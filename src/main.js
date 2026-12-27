@@ -320,7 +320,7 @@ async function main() {
       sim.render(encoder, context.getCurrentTexture().createView());
       device.queue.submit([encoder.finish()]);
     }
-    status.textContent = `${gpuLabel} | 256×256 | t = ${sim.simTime.toFixed(1)}`;
+    status.textContent = `${gpuLabel} | ${sim.nx}×${sim.ny} | t = ${sim.simTime.toFixed(1)}`;
     requestAnimationFrame(loop);
   }
 

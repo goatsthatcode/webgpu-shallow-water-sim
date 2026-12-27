@@ -8,25 +8,6 @@
 // Upwind (donor-cell) rather than LF: monotone, so the checkerboard mode that
 // plagues 2D LF advection cannot grow. CFL bound: (|u|+|v|)·dt/dx ≤ 1.
 
-struct Params {
-  width:     u32,
-  height:    u32,
-  dx:        f32,
-  dt:        f32,
-  step:      u32,
-  f:         f32,
-  H:         f32,
-  nu4:       f32,
-  A_eq:      f32,
-  tau:       f32,
-  beta:      f32,
-  _pad0:     u32,
-  _pad1:     u32,
-  H2:        f32,
-  g_prime:   f32,
-  layerMode: u32,
-}
-
 struct TracerParams {
   e_evap: f32,  // evaporation rate at equator
   k_prec: f32,  // precipitation rate coefficient

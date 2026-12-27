@@ -17,16 +17,6 @@
 // Operates element-wise over the flat [h1|u1|v1|h2|u2|v2] array — no
 // field-layout knowledge needed. Dispatched 1D over all 6·NX·NY elements.
 
-struct Params {
-  width:  u32,
-  height: u32,
-  dx:     f32,
-  dt:     f32,
-  step:   u32,
-  f:      f32,
-  H:      f32,
-}
-
 @group(0) @binding(0) var<uniform>             params:  Params;
 @group(0) @binding(1) var<storage, read>       buf_n:   array<f32>;
 @group(0) @binding(2) var<storage, read>       buf_k:   array<f32>;

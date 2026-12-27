@@ -1,10 +1,12 @@
 import rhsWGSL   from '../shaders/rhs.wgsl?raw';
 import blendWGSL from '../shaders/blend.wgsl?raw';
+import { withParams } from '../params.js';
 
 const WG_RHS   = 8;
 const WG_BLEND = 256;
 
-export function createRK4(device, bufs, paramsBuf, nx, ny) {
+// ctx: { bufs, paramsBuf, metricBuf, nx, ny }  (metricBuf not yet bound by this scheme)
+export function createRK4(device, { bufs, paramsBuf, nx, ny }) {
   const fieldBytes  = nx * ny * 6 * 4;
   const totalCells  = nx * ny * 6;
   const blendGroups = Math.ceil(totalCells / WG_BLEND);
@@ -36,8 +38,8 @@ export function createRK4(device, bufs, paramsBuf, nx, ny) {
   const blendLayout = device.createPipelineLayout({ bindGroupLayouts: [blendBGL] });
 
   // ── Pipelines ────────────────────────────────────────────────────────
-  const rhsMod   = device.createShaderModule({ label: 'rhs',   code: rhsWGSL });
-  const blendMod = device.createShaderModule({ label: 'blend', code: blendWGSL });
+  const rhsMod   = device.createShaderModule({ label: 'rhs',   code: withParams(rhsWGSL) });
+  const blendMod = device.createShaderModule({ label: 'blend', code: withParams(blendWGSL) });
 
   const rhsPipeline  = device.createComputePipeline({ label: 'rhs',  layout: rhsLayout,   compute: { module: rhsMod,   entryPoint: 'cs_main'    } });
   const s1Pipeline   = device.createComputePipeline({ label: 'rk4-s1', layout: blendLayout, compute: { module: blendMod, entryPoint: 'cs_stage1'  } });

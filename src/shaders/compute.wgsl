@@ -8,25 +8,6 @@
 //
 // Stability limit: c_bt·dt·(1/dx+1/dy) ≤ 1  where  c_bt = √(H+H2).
 
-struct Params {
-  width:   u32,  // [0]
-  height:  u32,  // [1]
-  dx:      f32,  // [2]
-  dt:      f32,  // [3]
-  step:    u32,  // [4]
-  f:       f32,  // [5]  base Coriolis
-  H:       f32,  // [6]  upper layer mean depth H1
-  nu4:     f32,  // [7]  (unused in LF)
-  A_eq:    f32,  // [8]  thermal forcing amplitude
-  tau:     f32,  // [9]  Newtonian relaxation timescale
-  beta:    f32,  // [10] beta-plane parameter
-  _pad0:   u32,  // [11] (gain in render shader)
-  _pad1:   u32,  // [12] (mode in render shader)
-  H2:      f32,  // [13] lower layer mean depth
-  g_prime: f32,  // [14] reduced gravity
-  layerMode: u32,  // [15] 0=single-layer, 1=two-layer
-}
-
 @group(0) @binding(0) var<uniform>             params: Params;
 @group(0) @binding(1) var<storage, read>       src:    array<f32>;
 @group(0) @binding(2) var<storage, read_write> dst:    array<f32>;

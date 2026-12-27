@@ -1,12 +1,14 @@
 import computeWGSL from '../shaders/compute.wgsl?raw';
+import { withParams } from '../params.js';
 
 const WG = 8;
 
-export function createLaxFriedrichs(device, bufs, paramsBuf, nx, ny) {
+// ctx: { bufs, paramsBuf, metricBuf, nx, ny }  (metricBuf not yet bound by this scheme)
+export function createLaxFriedrichs(device, { bufs, paramsBuf, nx, ny }) {
   const pipeline = device.createComputePipeline({
     label: 'lf', layout: 'auto',
     compute: {
-      module: device.createShaderModule({ label: 'lf-compute', code: computeWGSL }),
+      module: device.createShaderModule({ label: 'lf-compute', code: withParams(computeWGSL) }),
       entryPoint: 'cs_main',
     },
   });

@@ -7,26 +7,6 @@
 //   5 — baroclinic vorticity:  (ζ1 − ζ2)·gain
 //   6 — tracer q:              q·gain  (moisture)
 
-struct Params {
-  width:   u32,  // [0]
-  height:  u32,  // [1]
-  dx:      f32,  // [2]
-  dt:      f32,  // [3]
-  step:    u32,  // [4]
-  f:       f32,  // [5]
-  H:       f32,  // [6]  upper layer mean depth H1
-  nu4:     f32,  // [7]
-  A_eq:    f32,  // [8]
-  tau:     f32,  // [9]
-  beta:    f32,  // [10]
-  gain:    f32,  // [11]
-  mode:    u32,  // [12]
-  H2:      f32,  // [13] lower layer mean depth
-  g_prime: f32,  // [14]
-  layerMode: u32,  // [15]
-  q_sat:     f32,  // [16] saturation threshold — used to normalize tracer display
-}
-
 @group(0) @binding(0) var<uniform>        params: Params;
 @group(0) @binding(1) var<storage, read>  field:  array<f32>;
 @group(0) @binding(2) var<storage, read>  tracer: array<f32>;
