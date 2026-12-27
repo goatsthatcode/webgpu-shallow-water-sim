@@ -1,0 +1,89 @@
+<!doctype html>
+<meta charset="utf-8"><title>SHT GPU vs CPU</title>
+<pre id="out">running...</pre>
+<script type="module">
+import { createSHT } from '../src/spectral/sht.js';
+import { createSHTCPU } from '../src/spectral/sht-cpu.js';
+import { specIndex } from '../src/spectral/legendre-cpu.js';
+const out = document.getElementById('out');
+const log = (s) => { out.textContent += '\n' + s; console.log(s); };
+async function readback(device, buf, floats) {
+  const rb = device.createBuffer({ size: floats * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const e = device.createCommandEncoder(); e.copyBufferToBuffer(buf, 0, rb, 0, floats * 4);
+  device.queue.submit([e.finish()]); await rb.mapAsync(GPUMapMode.READ);
+  const r = new Float32Array(rb.getMappedRange().slice(0)); rb.unmap(); rb.destroy(); return r;
+}
+let seed = 11; const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296) * 2 - 1;
+// max |a-b| / max |ref|
+const rel = (x, ref) => { let d = 0, m = 0; for (let i = 0; i < ref.length; i++) { d = Math.max(d, Math.abs(x[i] - ref[i])); m = Math.max(m, Math.abs(ref[i])); } return d / (m || 1); };
+async function main() {
+  out.textContent = '';
+  if (!navigator.gpu) throw new Error('no navigator.gpu');
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw new Error('no adapter');
+  const device = await adapter.requestDevice();
+  let fail = false;
+  device.addEventListener('uncapturederror', (e) => { fail = true; log('GPU ERROR: ' + e.error.message); });
+  const mk = (n, data) => {
+    const b = device.createBuffer({ size: n * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    if (data) device.queue.writeBuffer(b, 0, Float32Array.from(data)); return b;
+  };
+  const run = (fn) => { const e = device.createCommandEncoder(); fn(e); device.queue.submit([e.finish()]); };
+  for (const [T, nlat, nlon] of [[42, 64, 128], [85, 128, 256]]) {
+    const a = 1.5;
+    const G = createSHT(device, { T, nlat, nlon, a });
+    const C = createSHTCPU({ T, nlat, nlon, a });
+    const randSpec = () => {
+      const c = new Float64Array(C.specFloats);
+      for (let m = 0; m <= T; m++) for (let l = m; l <= T; l++) {
+        const i = 2 * specIndex(T, l, m), d = 1 / (1 + l);
+        c[i] = rnd() * d; c[i + 1] = m === 0 ? 0 : rnd() * d;
+      }
+      return c;
+    };
+    const psi = randSpec(), chi = randSpec();
+    const gRef = C.synthesis(psi), { u: uRef, v: vRef } = C.synthesisUV(psi, chi);
+    const sPsi = mk(G.specFloats, psi), sChi = mk(G.specFloats, chi), sOut = mk(G.specFloats), sOut2 = mk(G.specFloats);
+    const gBuf = mk(G.gridFloats), uBuf = mk(G.gridFloats), vBuf = mk(G.gridFloats), gIn = mk(G.gridFloats, gRef), g2 = mk(G.gridFloats);
+    const res = [];
+    run((e) => G.synthesis(e, sPsi, gBuf));
+    res.push(['synthesis vs CPU', rel(await readback(device, gBuf, G.gridFloats), gRef), 2e-5]);
+    run((e) => G.analysis(e, gIn, sOut));
+    res.push(['analysis vs CPU (CPU-synthesized grid)', rel(await readback(device, sOut, G.specFloats), psi), 2e-5]);
+    run((e) => { G.analysis(e, gIn, sOut); G.synthesis(e, sOut, g2); });
+    res.push(['grid->spec->grid round trip', rel(await readback(device, g2, G.gridFloats), gRef), 2e-5]);
+    run((e) => G.synthesisUV(e, sPsi, sChi, uBuf, vBuf));
+    res.push(['synthesisUV u vs CPU', rel(await readback(device, uBuf, G.gridFloats), uRef), 5e-5]);
+    res.push(['synthesisUV v vs CPU', rel(await readback(device, vBuf, G.gridFloats), vRef), 5e-5]);
+    run((e) => G.laplacian(e, sPsi, sOut));
+    res.push(['laplacian vs CPU', rel(await readback(device, sOut, G.specFloats), C.laplacian(psi)), 1e-6]);
+    run((e) => { G.laplacian(e, sPsi, sOut); G.invLaplacian(e, sOut, sOut2); });
+    const ref0 = Float64Array.from(psi); ref0[0] = ref0[1] = 0;
+    res.push(['invLaplacian(laplacian) = id (l=0 zeroed)', rel(await readback(device, sOut2, G.specFloats), ref0), 1e-6]);
+    run((e) => { G.laplacianInPlace(e, sOut); });
+    res.push(['laplacianInPlace vs CPU', rel(await readback(device, sOut, G.specFloats), C.laplacian(C.laplacian(psi))), 1e-6]);
+    const zb = mk(G.specFloats), db = mk(G.specFloats);
+    run((e) => G.vortDiv(e, sPsi, sChi, zb, db));
+    const vd = C.vortDiv(psi, chi);
+    res.push(['vortDiv zeta vs CPU', rel(await readback(device, zb, G.specFloats), vd.zeta), 1e-6]);
+    res.push(['vortDiv delta vs CPU', rel(await readback(device, db, G.specFloats), vd.delta), 1e-6]);
+    // solid body rotation on GPU
+    const u0 = 20, sb = new Float64Array(G.specFloats); sb[2 * specIndex(T, 1, 0)] = -a * u0 / Math.sqrt(3);
+    const sbBuf = mk(G.specFloats, sb), zero = mk(G.specFloats);
+    run((e) => G.synthesisUV(e, sbBuf, zero, uBuf, vBuf));
+    const us = await readback(device, uBuf, G.gridFloats), vs = await readback(device, vBuf, G.gridFloats);
+    let eu = 0, ev = 0;
+    for (let j = 0; j < nlat; j++) for (let i = 0; i < nlon; i++) { eu = Math.max(eu, Math.abs(us[j * nlon + i] - u0 * G.cosphi[j])); ev = Math.max(ev, Math.abs(vs[j * nlon + i])); }
+    res.push(['solid body u = u0 cos(phi) (rel u0)', eu / u0, 2e-6]);
+    res.push(['solid body v = 0 (rel u0)', ev / u0, 2e-6]);
+    log(`== T=${T} nlat=${nlat} nlon=${nlon} ==`);
+    for (const [name, err, tol] of res) {
+      const ok = err <= tol; if (!ok) fail = true;
+      log(`${ok ? 'PASS' : 'FAIL'}  ${name.padEnd(46)} rel err ${err.toExponential(2)} (tol ${tol.toExponential(0)})`);
+    }
+    G.destroy();
+  }
+  log(fail ? 'RESULT: FAIL' : 'RESULT: PASS');
+}
+main().catch((e) => { log('ERROR: ' + e.message); log('RESULT: ERROR'); });
+</script>
