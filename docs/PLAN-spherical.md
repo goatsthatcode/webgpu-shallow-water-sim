@@ -1,0 +1,43 @@
+# Plan: switchable geometry, spectral solver, spherical simulation
+
+Status: draft. Source of truth for the Stage 8+ work. Update checkboxes as tasks land.
+
+## Goals
+
+1. Add **geometry** as a third switchable axis (alongside scheme and layer mode): `flat` (existing doubly-periodic torus) and `sphere`.
+2. Add a **spectral shallow-water solver on the sphere** (spherical harmonics: longitude FFT + Legendre transform, vorticity-divergence form).
+3. Fix the precipitation tracers on both geometries.
+4. **Hard constraint: the existing flat model keeps working and keeps producing the same output.** Every refactor task must pass the regression snapshot (T1).
+
+## Design decisions
+
+- **Fourier/FFT, not Chebyshev.** No hard boundaries: longitude is periodic, and the poles are handled by the harmonic basis.
+- **Spherical harmonics, not 3D Cartesian.** Y_l^m = P_l^m(sin φ) e^{imλ}. Laplacian is diagonal: -l(l+1)/a². Gaussian latitude grid, triangular truncation, nlat ≈ (3T+1)/2 for dealiasing.
+- **Vorticity-divergence form.** Prognostic ζ, δ, h as spectral coefficients; (u,v) recovered from ψ, χ. Nonlinear terms evaluated on the grid (transform method). Semi-implicit for gravity waves.
+- **Geometry plug-in interface** (`src/geometries/<id>.js`):
+  ```
+  { id, nx, ny, wrapY, metricBuf, createState(), schemes, renderConfig, destroy() }
+  ```
+  `metricBuf` is a per-row buffer (dx_eff(j), dy_eff(j), cosφ(j), f(j)). Flat geometry = all 1s, so flat output must be unchanged.
+- **Schemes are registered per geometry.** LF and RK4 -> `flat` only. Spectral -> `sphere` only. Spectral writes grid-space h,u,v into the shared `[h1|u1|v1|h2|u2|v2]` layout so render and tracer keep working.
+- **Switching:** scheme and layer switches preserve state; a geometry switch resets state (grid shapes differ). Buffers are allocated per geometry (no module-level GRID_NX/NY).
+- **Params struct** is currently hand-duplicated per shader (and slot 16 `q_sat` is outside the tracer's struct). Consolidate into one shared WGSL snippet / one JS layout definition.
+
+## Tasks
+
+Dependencies: T1 -> T2 -> T3 -> T7. T4, T5 are independent (new files only) and can run in parallel with T1-T3. T6 needs T4+T5+T3. T8 needs T3 (flat) and T7 (sphere).
+
+- [ ] **T1 — Regression snapshot.** Read all source. Add a way to run the flat model headlessly/deterministically for N steps from the fixed IC in each scheme (LF, RK4; 1-layer and 2-layer) and record checksums plus sample values to `tests/flat-snapshot.json`, with a script/page to re-check. Deliverable: snapshot + one-command check + notes on how it was verified.
+- [ ] **T2 — Refactor to a geometry interface, flat only.** Extract grid constants from `sim.js`, introduce `src/geometries/flat.js` per the interface above, make the tracer and render read from it, split `sim.js` into SWE state / tracer state / params, and consolidate the params struct. No behaviour change; T1 snapshot must pass bit-for-bit (or document and justify any difference).
+- [ ] **T3 — Geometry selector in UI.** Geometry dropdown in `index.html`/`main.js`; disable inapplicable controls; geometry switch = reset. Only `flat` is available until T7.
+- [ ] **T4 — WebGPU FFT module.** `src/spectral/fft.js` + WGSL. Batched real-to-complex / complex-to-real 1D FFT along the longitude axis, power-of-two sizes (≥ 64, up to 512), plus a plain-JS CPU reference and tests. Deliverable: round-trip error and comparison vs naive DFT.
+- [ ] **T5 — Legendre transform module.** `src/spectral/legendre.js`: Gauss-Legendre nodes/weights, normalized associated Legendre P_l^m and derivative-weighted H_l^m tables for triangular truncation T, forward (grid->spectral) and inverse as batched matmul in WGSL, plus CPU reference and tests. Deliverable: round-trip grid->spectral->grid error for random band-limited fields, and exact Laplacian eigenvalue check.
+- [ ] **T6 — Spherical harmonic transform (SHT).** Compose T4+T5 into `src/spectral/sht.js`: `analysis(grid) -> coeffs`, `synthesis(coeffs) -> grid`, plus vector synthesis (ζ,δ -> u,v via ψ,χ). Validate on analytic fields (e.g. Y_2^1, solid-body rotation).
+- [ ] **T7 — Sphere geometry + spectral SWE scheme.** `src/geometries/sphere.js` (Gaussian grid, metric buffer, lat-lon render mapping) and `src/schemes/spectral-swe.js` (vorticity-divergence, semi-implicit leapfrog or IMEX RK, hyperdiffusion). Validate with Williamson test cases 2 and 5. Enable in the T3 selector.
+- [ ] **T8 — Tracer fixes (both geometries).** Metric-aware advection, no pole wrap on the sphere, struct/slot cleanup, visible precipitation field, consider less diffusive advection and the CFL clamp. Details to be refined after T2.
+- [ ] **T9 — Docs.** Update README: roadmap (replace the Stage 8 "sphere projection" wording), architecture, controls, geometry recipes.
+
+## Execution notes
+
+- Agents must not start another dev server (one is already running on :5173) and must not commit; the lead reviews and commits.
+- WebGPU may not be testable headlessly. Every task must state exactly what was and was not verified, and prefer CPU-reference tests runnable under plain `node` where possible.
