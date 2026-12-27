@@ -21,6 +21,7 @@ export function createRenderer(device, canvasFormat, geometry, swe, tracer, para
   })));
 
   return {
+    destroy() {}, // no owned buffers; pipeline/bind groups are GC'd
     draw(encoder, view, sweCur) {
       const pass = encoder.beginRenderPass({
         colorAttachments: [{

@@ -1,9 +1,11 @@
 import { createSimulation } from './sim.js';
+import { geometries }       from './geometries/index.js';
 
 const status      = document.getElementById('status');
 const pauseBtn    = document.getElementById('pause-btn');
 const resetBtn      = document.getElementById('reset-btn');
 const schemeSelect  = document.getElementById('scheme-select');
+const geometrySelect = document.getElementById('geometry-select');
 const speedSlider = document.getElementById('speed-slider');
 const speedVal    = document.getElementById('speed-val');
 const sigmaSlider = document.getElementById('sigma-slider');
@@ -150,6 +152,27 @@ function setLayerUI(twoLayer, sim) {
   updateGPDisplay(parseFloat(gpSlider.value), H, H2);
 }
 
+const SCHEME_LABELS = {
+  'lax-friedrichs': 'Lax-Friedrichs (1st order)',
+  'rk4':            'RK4 (4th order)',
+};
+
+// Populate the scheme dropdown from the active geometry, disable the controls it
+// declares inapplicable (re-enabling any disabled for a previous geometry).
+let disabledIds = [];
+function applyGeometryUI(sim) {
+  const g = sim.geometry;
+  while (schemeSelect.options.length) schemeSelect.remove(0);
+  for (const name of Object.keys(g.schemes)) {
+    schemeSelect.add(new Option(SCHEME_LABELS[name] ?? name, name));
+  }
+  schemeSelect.value = sim.scheme;
+  geometrySelect.value = g.id;
+  for (const id of disabledIds) { const el = document.getElementById(id); if (el) el.disabled = false; }
+  disabledIds = g.disabledControls ?? [];
+  for (const id of disabledIds) { const el = document.getElementById(id); if (el) el.disabled = true; }
+}
+
 async function main() {
   if (!navigator.gpu) {
     status.textContent = 'WebGPU not supported — use Chrome 113+ or Safari 18+';
@@ -165,6 +188,9 @@ async function main() {
   context.configure({ device, format, alphaMode: 'opaque' });
 
   const sim = createSimulation(device, format);
+
+  for (const id of Object.keys(geometries)) geometrySelect.add(new Option(id, id));
+  applyGeometryUI(sim);
 
   const info     = adapter.info ?? (await adapter.requestAdapterInfo?.()) ?? {};
   const gpuLabel = info.description || info.vendor || 'gpu';
@@ -282,6 +308,11 @@ async function main() {
 
   schemeSelect.addEventListener('change', () => {
     sim.setScheme(schemeSelect.value);
+  });
+
+  geometrySelect.addEventListener('change', () => {
+    sim.setGeometry(geometrySelect.value); // resets state; may fall back to default scheme
+    applyGeometryUI(sim);
   });
 
   evapSlider.addEventListener('input', () => {

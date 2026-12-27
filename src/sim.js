@@ -1,16 +1,10 @@
-import { createFlatGeometry } from './geometries/flat.js';
+import { geometries }          from './geometries/index.js';
 import { createParams, DT }   from './params.js';
 import { createTracer }       from './tracer-state.js';
 import { createRenderer }     from './render.js';
 
-export function createSimulation(device, canvasFormat, initialScheme) {
-  const geometry = createFlatGeometry(device);
-  const { nx, ny } = geometry;
-
-  const swe    = geometry.createState();
-  const params = createParams(device, nx, ny);
-
-  // ── Mutable physics state ────────────────────────────────────────────────
+export function createSimulation(device, canvasFormat, initialScheme, initialGeometry = 'flat') {
+  // ── Mutable physics state (survives geometry switches) ───────────────────
   let step      = 0;
   let f         = 0.0;
   let H         = 0.25;
@@ -29,14 +23,9 @@ export function createSimulation(device, canvasFormat, initialScheme) {
   let k_prec = 2.0;
   let q_sat  = 1.0;
 
-  const tracer   = createTracer(device, geometry, swe, params, { e_evap, k_prec, q_sat });
-  const renderer = createRenderer(device, canvasFormat, geometry, swe, tracer, params);
-  const uploadTracerParams = () => tracer.setParams({ e_evap, k_prec, q_sat });
+  // ── Per-geometry resources (rebuilt by setGeometry) ──────────────────────
+  let geometry, nx, ny, swe, params, tracer, renderer, scheme, schemeName;
 
-  swe.uploadIC(sigma);
-  tracer.reset();
-
-  // ── Active SWE scheme (from the geometry's registry) ─────────────────────
   function makeScheme(name) {
     const factory = geometry.schemes[name];
     if (!factory) throw new Error(`scheme '${name}' not available for geometry '${geometry.id}'`);
@@ -44,7 +33,34 @@ export function createSimulation(device, canvasFormat, initialScheme) {
       bufs: swe.bufs, paramsBuf: params.buf, metricBuf: geometry.metricBuf, nx, ny,
     });
   }
-  let scheme = makeScheme(initialScheme ?? geometry.defaultScheme);
+
+  function build(id, wantedScheme) {
+    const factory = geometries[id];
+    if (!factory) throw new Error(`unknown geometry '${id}'`);
+    geometry = factory(device);
+    ({ nx, ny } = geometry);
+    swe      = geometry.createState();
+    params   = createParams(device, nx, ny);
+    tracer   = createTracer(device, geometry, swe, params, { e_evap, k_prec, q_sat });
+    renderer = createRenderer(device, canvasFormat, geometry, swe, tracer, params);
+    swe.uploadIC(sigma);
+    tracer.reset();
+    schemeName = wantedScheme && geometry.schemes[wantedScheme] ? wantedScheme : geometry.defaultScheme;
+    scheme = makeScheme(schemeName);
+  }
+
+  function teardown() {
+    scheme.destroy();
+    renderer.destroy?.();
+    tracer.destroy();
+    swe.destroy();
+    params.destroy();
+    geometry.destroy();
+  }
+
+  const uploadTracerParams = () => tracer.setParams({ e_evap, k_prec, q_sat });
+
+  build(initialGeometry, initialScheme);
 
   // ── Tick / render ─────────────────────────────────────────────────────────
   function tick(encoder, substeps = 1) {
@@ -75,14 +91,28 @@ export function createSimulation(device, canvasFormat, initialScheme) {
     const prevCur = scheme.readBuf;
     scheme.destroy();
     scheme = makeScheme(name);
+    schemeName = name;
     scheme.setCur(prevCur);
   }
 
+  // Geometry switch = full reset: grid shapes differ, so all state is rebuilt.
+  // Physics parameters (sliders) are kept. Falls back to the new geometry's
+  // defaultScheme if the current scheme is unsupported. Returns the active scheme.
+  function setGeometry(id) {
+    if (!geometries[id]) throw new Error(`unknown geometry '${id}'`);
+    const wanted = schemeName;
+    teardown();
+    step = 0;
+    build(id, wanted);
+    return schemeName;
+  }
+
   return {
-    tick, render, reset, setScheme,
+    tick, render, reset, setScheme, setGeometry,
     get nx() { return nx; },
     get ny() { return ny; },
     get geometry() { return geometry; },
+    get scheme()   { return schemeName; },
     setF(v)          { f = v; },
     setH(v)          { H = v; },
     setH2(v)         { H2 = v; },

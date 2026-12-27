@@ -9,7 +9,9 @@ const NY = 256;
 // Doubly-periodic flat torus, unit grid spacing.
 //
 // Geometry interface:
-//   { id, nx, ny, wrapY, metricBuf, createState(), schemes, renderConfig, destroy() }
+//   { id, label, nx, ny, wrapY, metricBuf, createState(), schemes, defaultScheme,
+//     renderConfig, disabledControls, destroy() }
+// disabledControls: optional array of UI element ids main.js disables while active.
 // metricBuf: per-row storage buffer, 4 f32 per row = (dx_eff, dy_eff, cosphi, f_row).
 // For flat these are (1, 1, 1, 0); the beta-plane f_eff stays in the shaders for now.
 export function createFlatGeometry(device) {
@@ -28,6 +30,8 @@ export function createFlatGeometry(device) {
 
   const geometry = {
     id: 'flat',
+    label: 'flat (torus)',
+    disabledControls: [],
     nx: NX,
     ny: NY,
     wrapY: true,
