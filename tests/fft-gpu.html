@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8"><title>FFT GPU vs CPU</title>
+<pre id="out">running...</pre>
+<script type="module">
+import { createFFT } from '/src/spectral/fft.js';
+import { rfftBatch, irfftBatch } from '/src/spectral/fft-cpu.js';
+const out = document.getElementById('out');
+const log = (s) => { out.textContent += '\n' + s; console.log(s); };
+async function readBack(device, buf, size) {
+  const rb = device.createBuffer({ size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  const e = device.createCommandEncoder(); e.copyBufferToBuffer(buf, 0, rb, 0, size);
+  device.queue.submit([e.finish()]); await rb.mapAsync(GPUMapMode.READ);
+  const a = new Float32Array(rb.getMappedRange().slice(0)); rb.destroy(); return a;
+}
+async function main() {
+  out.textContent = '';
+  if (!navigator.gpu) throw new Error('no navigator.gpu');
+  const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+  let fail = 0, seed = 7;
+  const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32) * 2 - 1;
+  const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+  for (const n of [64, 128, 256, 512]) {
+    const batch = 33, m = n / 2 + 1;
+    const x = Float32Array.from({ length: batch * n }, rnd);
+    const fft = createFFT(device, { n, batch });
+    const a = device.createBuffer({ size: x.byteLength, usage: S });
+    const b = device.createBuffer({ size: batch * m * 8, usage: S });
+    const c = device.createBuffer({ size: x.byteLength, usage: S });
+    device.queue.writeBuffer(a, 0, x);
+    const enc = device.createCommandEncoder();
+    fft.forward(enc, a, b); fft.inverse(enc, b, c);
+    device.queue.submit([enc.finish()]);
+    const spec = await readBack(device, b, batch * m * 8);
+    const rt = await readBack(device, c, x.byteLength);
+    const ref = rfftBatch(Float64Array.from(x), n, batch);
+    let e1 = 0, e2 = 0;
+    for (let i = 0; i < ref.length; i++) e1 = Math.max(e1, Math.abs(ref[i] - spec[i]));
+    for (let i = 0; i < x.length; i++) e2 = Math.max(e2, Math.abs(rt[i] - x[i]));
+    const ok = e1 < 1e-4 && e2 < 1e-4; if (!ok) fail++;
+    log(`${ok ? 'PASS' : 'FAIL'} n=${n} batch=${batch}: forward vs CPU max err ${e1.toExponential(3)}, GPU round-trip max err ${e2.toExponential(3)}`);
+    fft.destroy();
+  }
+  log(fail ? 'FAILED' : 'ALL PASSED');
+  window.__fftResult = fail ? 'FAILED' : 'ALL PASSED';
+}
+main().catch((e) => { log('ERROR ' + e.message); window.__fftResult = 'ERROR ' + e.message; });
+</script>
