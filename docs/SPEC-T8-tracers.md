@@ -29,8 +29,28 @@ User-reported problems with the current tracer (flat only): (1) moisture smears 
 ## Stages
 
 - **T8a — advection (Opus).** Semi-Lagrangian quasi-monotone advection for flat (replacing `tracer.wgsl` upwind) and a sphere tracer (new `tracer-sphere.wgsl` or shared WGSL with a geometry-selected include). Remove the CFL clamp. Sphere geometry gets `supportsTracer: true`; sim.js ticks the tracer on the sphere (decide per-substep vs once per tick; document); render-sphere gets the tracer display mode (mode 6) and the moisture sliders become visible there. Physics in T8a = the *existing* evap/precip formulas (so advection is judged in isolation). Tests: node reference of the interpolation/trajectory math (flat + sphere incl. pole crossing); solid-body-rotation advection of a Gaussian blob / cosine bell around the sphere (Williamson case 1, alpha = 0 and pi/4 and pi/2 so it crosses the poles) with measured l2 error and extrema (no new extrema); flat translation test; frame cost. Flat SWE bit-exact; regenerate tracer snapshot entries only per the rule above.
+
+  *[T8a notes]* Files: `src/tracer-sl-cpu.js` (float64 reference + sphere row table), `src/shaders/tracer.wgsl` (flat), `src/shaders/tracer-sphere.wgsl`, `src/tracer-state.js` (kernel/constants from `geometry.tracer = { wgsl, rateScale, radius, table }`, binding 5 = table), `tests/tracer.test.mjs` (node), `tests/tracer-cases.js`, `tests/tracer-gpu.html`.
+  - Sphere trajectories: great-circle rotation `P cos(th) - V̂ sin(th)` of the 3D position, velocities interpolated bilinearly as Cartesian vectors. Gaussian-row cubic (non-uniform in latitude), rows -2..nlat+1 via pole continuation (row table).
+  - Limiter detail added: fractions within 1e-4 of a grid line are snapped onto it, and a point on a grid line is bounded by every cell containing it. Without it, zonal (grid-aligned) flow let f32 vs f64 rounding pick the limiter's neighbour row (W1 alpha = 0 mass drift +1.5% CPU vs -5.8% GPU).
+  - Tick: per substep on both geometries (`scheme.tick(enc, 1)` + tracer). Reasons: the sphere scheme writes grid u, v only at the end of a tick; results are independent of frame chunking (verified bit-identical, 120x1 vs 4x30); the explicit precip sink needs small k*dt. Sphere rates are per model hour (rateScale 1/3600).
+  - Results (T42, dt = 600 s, one revolution, CPU f64 = GPU f32 to |dl2| < 1e-4): W1 l2 0.297 / 0.258 / 0.294 (alpha 0, pi/4, pi/2), min 0, max 633 / 709 / 648 of 1000, mass +1.5% / +6.7% / +5.0%. Errors are dominated by the clamp eroding the peak at Courant ~0.07 (without the clamp l2 ~0.21, mass < 1%, but undershoot to -45). Flat Gaussian translation (sigma 6, 2 crossings): l2 0.083, peak 0.86 (old upwind 0.85 and 0.11).
+  - Cost (Apple GPU): flat step 31 us (upwind 8.5 us), sphere step 16 us; sphere frame (2 steps + render) 0.65 -> 0.71 ms.
 - **T8b — physics + precip field (Sonnet).** `q_sat(T)`, bulk evaporation, precipitation with RH_crit, precipitation-rate buffer, both geometries. Tests: box-model checks (single cell relaxes to q_sat; precipitation only above RH_crit*q_sat; q >= 0), global moisture budget (sum E - sum P vs d/dt sum q) within tolerance on a quiescent flow.
 - **T8c — display + UI (Sonnet).** Precip-rate display mode, slider labels/ranges (`k_evap`, `k_prec`, `q_sat0`/`RH_crit` if exposed), visible on both geometries, README snippets deferred to T9.
 - **T8d — latent-heating feedback (Opus).** As described above, in LF, RK4 and spectral schemes, behind `lambda` (default 0). Tests: lambda = 0 leaves flat SWE bit-exact and sphere GPU page passing; lambda > 0 conserves mean h/Phi'_00 (to roundoff), stays stable over long runs, and produces a visible circulation response to a localized moisture source (qualitative screenshot).
 
 Each stage ends with lead review and a commit.
+
+## Decision log
+
+- **T8a review (lead + user):** Williamson 1 on the T42 sphere gives l2 ~0.26-0.30 and mass drift +1.5% to +6.7% (flat translation is much better than the old upwind: peak 0.86 vs 0.11). Cause: at Courant ~0.07 semi-Lagrangian re-interpolates every step (diffusive) and the quasi-monotone limiter clips peaks. **Decision: accept for now (option 3).** T8b adds a moisture budget diagnostic and a cheap global mass fixer on the advection step. Revisit later if filaments still look too smeared.
+
+## Deferred: tracer-physics improvement backlog (later iteration)
+
+- Better sphere advection accuracy: longer/decoupled tracer time step, or a conservative flux-form (finite-volume) scheme with polar handling; a less peak-clipping limiter (e.g. positivity-only plus mass fixer, or a shape-preserving limiter with a relaxed bound).
+- Unify tracer display mapping between flat and sphere.
+- Evaporation over land/ocean masks and surface-flux dependence on wind speed.
+- Humidity-dependent precipitation efficiency, re-evaporation of falling rain, and a proper moist-static-energy / heating profile instead of a layer mass source.
+- Vertical structure (two-layer tracer, moisture in the lower layer with convergence-driven precipitation).
+- Phone performance profiling of the tracer pass.

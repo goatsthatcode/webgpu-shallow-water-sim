@@ -1,0 +1,242 @@
+// GPU validation of the T8a semi-Lagrangian tracer (src/shaders/tracer.wgsl, tracer-sphere.wgsl)
+// against the float64 reference src/tracer-sl-cpu.js. Uses the production path (geometry objects,
+// createSweState, createParams, createTracer, createSimulation). Checks:
+//   1. one step, flat: random smooth velocity (Courant up to ~1.5) + sources, GPU vs CPU;
+//   2. one step, sphere, dt = 600 s and dt = 7200 s (trajectories that cross the poles in one step);
+//   3. Williamson case 1 on the GPU (alpha = 0, pi/4, pi/2, 1728 steps) vs the CPU f64 numbers;
+//   4. flat translation on the GPU (same test as tests/tracer.test.mjs);
+//   5. sim.tick chunking independence on the sphere (30x1 vs 1x30 substeps, bit-identical);
+//   6. timing (informational) and no WebGPU validation errors.
+import { geometries } from '../src/geometries/index.js';
+import { createParams } from '../src/params.js';
+import { createTracer } from '../src/tracer-state.js';
+import { createSimulation } from '../src/sim.js';
+import { flatStep, sphereGrid, sphereStep } from '../src/tracer-sl-cpu.js';
+import { williamson1, sphereNorms, flatTranslation, flatNorms, fmtNorms, FLAT_T, EARTH_A, W1 } from './tracer-cases.js';
+import { fnv1a } from './flat-cases.js';
+
+const out = document.getElementById('out');
+const log = (s) => { out.textContent += s + '\n'; };
+let failed = 0;
+const check = (name, ok, extra = '') => { if (!ok) failed++; log(`${ok ? 'PASS' : 'FAIL'}  ${name} ${extra}`); };
+
+// CPU f64 reference numbers from `node tests/tracer.test.mjs` (T8a), for the GPU comparison.
+const W1_CPU = {
+  0:   { l1: 3.626e-1, l2: 2.974e-1, linf: 3.584e-1, max: 633.206, mass: 1.46e-2 },
+  0.25: { l1: 3.477e-1, l2: 2.575e-1, linf: 2.845e-1, max: 709.236, mass: 6.69e-2 },
+  0.5: { l1: 3.675e-1, l2: 2.936e-1, linf: 3.465e-1, max: 648.266, mass: 4.99e-2 },
+};
+
+function hook(device) {
+  const orig = device.createBuffer.bind(device);
+  device.createBuffer = (d) => orig(d.label === 'rb' ? d : { ...d, usage: d.usage | GPUBufferUsage.COPY_SRC });
+}
+async function readback(device, buf, bytes) {
+  const stage = device.createBuffer({ label: 'rb', size: bytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const enc = device.createCommandEncoder();
+  enc.copyBufferToBuffer(buf, 0, stage, 0, bytes);
+  device.queue.submit([enc.finish()]);
+  await stage.mapAsync(GPUMapMode.READ);
+  const o = new Float32Array(stage.getMappedRange().slice(0));
+  stage.unmap(); stage.destroy();
+  return o;
+}
+
+// Standalone tracer on a geometry: state buffer with given u, v (blocks 1, 2), params with dt.
+function makeRig(device, geoId, { dt, sources }) {
+  const geometry = geometries[geoId](device);
+  const { nx, ny } = geometry;
+  const swe = geometry.createState();
+  const params = createParams(device, nx, ny, dt ?? geometry.dt);
+  params.upload();
+  const tracer = createTracer(device, geometry, swe, params, sources);
+  return {
+    geometry, nx, ny, swe, params, tracer,
+    setVel(u, v) {
+      const n = nx * ny;
+      device.queue.writeBuffer(swe.bufs[0], n * 4, Float32Array.from(u));
+      device.queue.writeBuffer(swe.bufs[0], 2 * n * 4, Float32Array.from(v));
+    },
+    setQ(q) { tracer.reset(); device.queue.writeBuffer(tracer.bufs[0], 0, Float32Array.from(q)); },
+    run(steps, perEnc = 200) {
+      for (let s = 0; s < steps; s += perEnc) {
+        const enc = device.createCommandEncoder();
+        for (let k = 0; k < Math.min(perEnc, steps - s); k++) tracer.tick(enc, 0);
+        device.queue.submit([enc.finish()]);
+      }
+    },
+    async q() { return readback(device, tracer.bufs[tracer.cur], nx * ny * 4); },
+    destroy() { tracer.destroy(); swe.destroy(); params.destroy(); geometry.destroy(); },
+  };
+}
+
+// Deterministic pseudo-random smooth field on a (ny x nx) grid: a few low Fourier modes.
+function smoothField(nx, ny, seed, nmodes = 6) {
+  let s = seed;
+  const rnd = () => (s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296;
+  const modes = Array.from({ length: nmodes }, () => [1 + Math.floor(rnd() * 5), 1 + Math.floor(rnd() * 4), rnd() * 6.283, rnd() * 2 - 1]);
+  const f = new Float64Array(nx * ny);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    let v = 0;
+    for (const [kx, ky, ph, a] of modes) v += a * Math.cos(2 * Math.PI * (kx * i / nx + ky * j / ny) + ph);
+    f[j * nx + i] = v;
+  }
+  return f;
+}
+
+// GPU vs CPU diff, robust to the rare limiter branch flips: max over all cells and the count of
+// cells above a threshold (a departure point within f32 roundoff of a cell edge can pick a different
+// corner set, which legitimately changes the clamp).
+function diffStats(g, c, scale) {
+  let mx = 0, big = 0; const d = [];
+  for (let k = 0; k < g.length; k++) { const e = Math.abs(g[k] - c[k]) / scale; d.push(e); mx = Math.max(mx, e); if (e > 1e-4) big++; }
+  d.sort((a, b) => a - b);
+  return { mx, big, p999: d[Math.floor(0.999 * (d.length - 1))] };
+}
+
+async function main() {
+  const adapter = await navigator.gpu.requestAdapter();
+  const device = await adapter.requestDevice();
+  const errors = [];
+  device.addEventListener('uncapturederror', (e) => errors.push(e.error.message));
+  hook(device);
+  const info = adapter.info ?? {};
+  log(`adapter: ${[info.vendor, info.architecture, info.description].filter(Boolean).join(' / ')}`);
+  const SRC = { e_evap: 0.01, k_prec: 2, q_sat: 0.5 };
+
+  // 1. flat one step
+  {
+    const R = makeRig(device, 'flat', { sources: SRC });
+    const { nx, ny } = R, n = nx * ny;
+    const u = Float32Array.from(smoothField(nx, ny, 11), (x) => 1.2 * x), v = Float32Array.from(smoothField(nx, ny, 23), (x) => 1.2 * x);
+    const q = Float32Array.from(smoothField(nx, ny, 37, 10), (x, k) => Math.max(0, 0.3 + 0.2 * x + 0.05 * Math.sin(k * 0.37)));
+    let cmax = 0; for (let k = 0; k < n; k++) cmax = Math.max(cmax, (Math.abs(u[k]) + Math.abs(v[k])) * 0.4);
+    R.setVel(u, v); R.setQ(q); R.run(1);
+    const g = await R.q();
+    const c = flatStep(Float64Array.from(q), Float64Array.from(u), Float64Array.from(v), { nx, ny, dt: 0.4, sources: SRC });
+    const st = diffStats(g, c, 1);
+    check('flat one step GPU vs CPU (max |diff|, q ~ 0.5)', st.mx < 1e-4 || (st.p999 < 1e-6 && st.big < 20),
+      `max ${st.mx.toExponential(2)}, p99.9 ${st.p999.toExponential(2)}, cells > 1e-4: ${st.big}; max (|u|+|v|) dt = ${cmax.toFixed(2)}`);
+    R.destroy();
+  }
+
+  // 2. sphere one step (dt = 600 and dt = 7200 s), tilted solid-body rotation + smooth perturbation
+  const G = sphereGrid(64, 128);
+  for (const dt of [600, 7200]) {
+    const R = makeRig(device, 'sphere', { dt, sources: { e_evap: 0.01, k_prec: 2, q_sat: 0.5 } });
+    const { nx, ny } = R, n = nx * ny;
+    const w = williamson1(G, Math.PI / 2);
+    const pu = smoothField(nx, ny, 5), pv = smoothField(nx, ny, 9);
+    const u = Float32Array.from(w.u, (x, k) => 2 * x + 10 * pu[k]), v = Float32Array.from(w.v, (x, k) => 2 * x + 10 * pv[k]);
+    const q = Float32Array.from(smoothField(nx, ny, 77, 10), (x, k) => Math.max(0, 0.3 + 0.2 * x + 0.3 * Math.max(0, G.phi[Math.floor(k / nx)] - 1.2)));
+    R.setVel(u, v); R.setQ(q); R.run(1);
+    const g = await R.q();
+    const c = sphereStep(G, Float64Array.from(q), Float64Array.from(u), Float64Array.from(v),
+      { dt, a: EARTH_A, sources: { e_evap: 0.01, k_prec: 2, q_sat: 0.5, rateScale: 1 / 3600 } });
+    const st = diffStats(g, c, 1);
+    let umax = 0; for (let k = 0; k < n; k++) umax = Math.max(umax, Math.hypot(u[k], v[k]));
+    check(`sphere one step GPU vs CPU, dt = ${dt} s (max |diff|, q ~ 0.5)`, st.mx < 1e-4 || (st.p999 < 1e-6 && st.big < 20),
+      `max ${st.mx.toExponential(2)}, p99.9 ${st.p999.toExponential(2)}, cells > 1e-4: ${st.big}; max |V| ${umax.toFixed(1)} m/s, max displacement ${(umax * dt / 1000).toFixed(0)} km`);
+    R.destroy();
+  }
+
+  // 3. Williamson 1 on the GPU
+  for (const ap of [0, 0.25, 0.5]) {
+    const R = makeRig(device, 'sphere', { dt: W1.dt, sources: { e_evap: 0, k_prec: 0, q_sat: 1 } });
+    const c = williamson1(G, ap * Math.PI);
+    R.setVel(c.u, c.v); R.setQ(c.q);
+    const t0 = performance.now();
+    R.run(c.steps);
+    const g = await R.q();
+    const ms = performance.now() - t0;
+    const r = sphereNorms(G, Float64Array.from(g), Float64Array.from(Float32Array.from(c.q)));
+    const ref = W1_CPU[ap];
+    log(`INFO W1 alpha=${ap}pi GPU f32, ${c.steps} steps: ${fmtNorms(r)} (${ms.toFixed(0)} ms incl. readback)`);
+    check(`W1 alpha=${ap}pi: no new extrema (min >= 0, max <= 1000)`, r.min >= 0 && r.max <= 1000);
+    check(`W1 alpha=${ap}pi: GPU norms match CPU f64 (|dl2| < 2e-3, |dmax| < 1 m, |dmass| < 2e-3)`,
+      Math.abs(r.l2 - ref.l2) < 2e-3 && Math.abs(r.max - ref.max) < 1 && Math.abs(r.mass - ref.mass) < 2e-3,
+      `CPU l2 ${ref.l2} max ${ref.max} mass ${ref.mass}`);
+    R.destroy();
+  }
+
+  // 4. flat translation on the GPU (sources off)
+  for (const [u0, v0, steps] of [[0.5, 0.25, 2560], [3.25, 1.625, 394]]) {
+    const R = makeRig(device, 'flat', { sources: { e_evap: 0, k_prec: 0, q_sat: 1 } });
+    const { nx, ny } = R;
+    const ic = flatTranslation(FLAT_T, u0, v0);
+    R.setVel(ic.u, ic.v); R.setQ(ic.q); R.run(steps);
+    const g = await R.q();
+    const sx = u0 * 0.4 * steps, sy = v0 * 0.4 * steps;
+    const qT = new Float64Array(nx * ny);
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const dx = ((i - nx / 2 - sx) % nx + 1.5 * nx) % nx - nx / 2, dy = ((j - ny / 2 - sy) % ny + 1.5 * ny) % ny - ny / 2;
+      qT[j * nx + i] = Math.exp(-(dx * dx + dy * dy) / (2 * FLAT_T.sigma ** 2));
+    }
+    const r = flatNorms(Float64Array.from(g), qT);
+    log(`INFO flat translation GPU, u=(${u0},${v0}), ${steps} steps: ${fmtNorms(r)}`);
+    check(`flat translation u=(${u0},${v0}): no new extrema, l2 < 0.25`, r.min >= 0 && r.max <= 1 && r.l2 < 0.25);
+    R.destroy();
+  }
+
+  // 5. chunking independence on the sphere (moisture on), WS5
+  {
+    const runSim = async (chunk) => {
+      const captured = {};
+      const orig = device.createBuffer;
+      device.createBuffer = (d) => { const b = orig(d); if (d.label) captured[d.label] = b; return b; };
+      const sim = createSimulation(device, 'bgra8unorm', undefined, 'sphere');
+      device.createBuffer = orig;
+      sim.setEEvap(0.01); sim.setKPrec(2); sim.setQSat(0.3);
+      sim.setTestCase('ws5');
+      for (let s = 0; s < 120; s += chunk) { const e = device.createCommandEncoder(); sim.tick(e, chunk); device.queue.submit([e.finish()]); }
+      await device.queue.onSubmittedWorkDone();
+      const n = sim.nx * sim.ny;
+      const st = await readback(device, captured['state-0'], n * 6 * 4);
+      const tr = await readback(device, captured[`tracer-0`], n * 4); // 120 steps: even -> buffer 0
+      let qmax = 0, qmin = Infinity; for (const x of tr) { qmax = Math.max(qmax, x); qmin = Math.min(qmin, x); }
+      sim.setGeometry('flat'); // tears the sphere resources down
+      return { st: fnv1a(st), tr: fnv1a(tr), qmax, qmin, gain: sim.gain };
+    };
+    const a = await runSim(1), b = await runSim(30);
+    check('sphere: sim.tick 120x1 == 4x30 substeps (state + tracer bit-identical)', a.st === b.st && a.tr === b.tr,
+      `state ${a.st}/${b.st} tracer ${a.tr}/${b.tr}; q in [${a.qmin.toFixed(4)}, ${a.qmax.toFixed(4)}] after 120 steps (q_sat 0.3)`);
+    check('sphere tracer with sources: finite, q >= 0, evaporation active', a.qmin >= 0 && a.qmax > 0 && Number.isFinite(a.qmax));
+  }
+
+  // 6. timing (informational)
+  {
+    const tick = async (R, n) => {
+      R.run(20); await device.queue.onSubmittedWorkDone();
+      const t0 = performance.now(); R.run(n, n); await device.queue.onSubmittedWorkDone();
+      return (performance.now() - t0) / n * 1000;
+    };
+    const F = makeRig(device, 'flat', { sources: SRC });
+    F.setVel(new Float32Array(F.nx * F.ny).fill(0.5), new Float32Array(F.nx * F.ny).fill(0.3));
+    log(`INFO flat tracer step (256x256), throughput over 2000 steps: ${(await tick(F, 2000)).toFixed(1)} us/step`);
+    F.destroy();
+    const S = makeRig(device, 'sphere', { sources: SRC });
+    const c = williamson1(G, Math.PI / 4); S.setVel(c.u, c.v);
+    log(`INFO sphere tracer step (T42 64x128), throughput over 2000 steps: ${(await tick(S, 2000)).toFixed(1)} us/step`);
+    S.destroy();
+
+    const target = device.createTexture({ size: [700, 350], format: 'bgra8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    const view = target.createView();
+    async function frameTime(sim, n, sub) {
+      for (let k = 0; k < 20; k++) { const e = device.createCommandEncoder(); sim.tick(e, sub); sim.render(e, view); device.queue.submit([e.finish()]); }
+      await device.queue.onSubmittedWorkDone();
+      const t0 = performance.now();
+      for (let k = 0; k < n; k++) { const e = device.createCommandEncoder(); sim.tick(e, sub); sim.render(e, view); device.queue.submit([e.finish()]); await device.queue.onSubmittedWorkDone(); }
+      return (performance.now() - t0) / n;
+    }
+    const sim = createSimulation(device, 'bgra8unorm', undefined, 'sphere');
+    sim.setMode(6);
+    log(`INFO sphere frame with tracer (2 steps + render, submit->done): ${(await frameTime(sim, 200, 2)).toFixed(2)} ms; 30 steps: ${(await frameTime(sim, 100, 30)).toFixed(2)} ms`);
+    sim.setGeometry('flat'); sim.setMode(6);
+    log(`INFO flat frame with tracer (2 steps + render, submit->done): ${(await frameTime(sim, 100, 2)).toFixed(2)} ms; 30 steps: ${(await frameTime(sim, 50, 30)).toFixed(2)} ms`);
+    target.destroy();
+  }
+
+  check('no WebGPU validation errors', errors.length === 0, errors.slice(0, 3).join(' | '));
+  log('\nRESULT: ' + (failed ? `FAIL (${failed})` : 'PASS'));
+}
+main().catch((e) => { log('ERROR ' + e.stack); log('RESULT: FAIL (exception)'); });

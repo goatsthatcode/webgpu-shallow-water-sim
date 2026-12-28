@@ -1,4 +1,6 @@
 import renderSphereWGSL from '../shaders/render-sphere.wgsl?raw';
+import tracerSphereWGSL from '../shaders/tracer-sphere.wgsl?raw';
+import { sphereGrid } from '../tracer-sl-cpu.js';
 import { createSpectralSWE, SPHERE_EARTH } from '../schemes/spectral-swe.js';
 import { createSweState } from '../swe-state.js';
 import { makeSphereIC, makeCoriolis, TEST_CASES } from './sphere-ic.js';
@@ -12,11 +14,21 @@ const NLON = 128;
 const DT   = 600; // model seconds per step (RK4 stable to ~1500 s at T42; see docs/SPEC-T7)
 
 const DAY = 86400;
+// Tracer source rates (e_evap, k_prec sliders) are per model hour on the sphere: k_prec*dt stays
+// <= 5*600/3600 = 0.83 over the slider range, so the explicit precipitation sink stays monotone.
+const TRACER_RATE_UNIT = 3600; // s
+// Default display gain per test case (set by sim on geometry switch / case change). The bump's
+// anomaly decays to a few tens of metres within ~2 days, invisible at the WS5-tuned gain 5.
+const DEFAULT_GAIN = { bump: 25, ws2: 5, 'ws2-tilt': 5, ws5: 5 };
 
 // Sphere geometry: single-layer shallow water on a rotating sphere, SI units, spectral solver.
 // Same geometry interface as flat.js, plus the optional members used by sim.js / main.js:
 //   dt                  model seconds per step (sim.simTime = step * dt)
-//   supportsTracer      false: sim.js never runs the tracer
+//   supportsTracer      true: sim.js ticks the tracer after every scheme step (one tick(encoder, 1)
+//                       per substep, see sim.js)
+//   tracer              { wgsl, rateScale, radius, table } for src/tracer-state.js (semi-Lagrangian,
+//                       tracer-sphere.wgsl; table = Gaussian row table with pole continuation)
+//   defaultGain         display gain applied by sim on geometry switch / test-case change (per case)
 //   hiddenControls      ids of UI controls main.js hides (whole label group) while active; may be a
 //                       getter (here it depends on the test case)
 //   sliders             { id: {min,max,step,value,name,hint,title,fmt,set(v)} } re-purposes existing
@@ -59,21 +71,23 @@ export function createSphereGeometry(device) {
     nx: NLON, ny: NLAT, wrapY: false,
     dt: DT,
     aspect: 2,
-    supportsTracer: false,
+    supportsTracer: true,
+    tracer: { wgsl: tracerSphereWGSL, rateScale: 1 / TRACER_RATE_UNIT, radius: a, table: sphereGrid(NLAT, NLON).rowTable },
+    get defaultGain() { return DEFAULT_GAIN[testCase] ?? 5; },
     metricBuf,
     schemes: {
       'spectral-swe': (d, ctx) => createSpectralSWE(d, { ...ctx, T, dt: DT }),
     },
     defaultScheme: 'spectral-swe',
     renderConfig: { wgsl: renderSphereWGSL },
-    // Flat-model parameters (and the tracer) that have no meaning here are hidden, not greyed out.
+    // Flat-model parameters that have no meaning here are hidden, not greyed out. The moisture
+    // sliders apply (T8a: same evap/precip formulas as flat, rates per model hour).
     // Possible later mappings: nu4 <-> spectral filter strength (K, p), scheme select once a
     // second sphere scheme exists. sigma and the depth slider only act on the bump IC.
     get hiddenControls() {
       const hide = [
         'H2-slider', 'gp-slider', 'f-slider', 'beta-slider', 'Aeq-slider', 'tau-slider',
-        'nu4-slider', 'evap-slider', 'qsat-slider', 'prec-slider', 'layers-group', 'moisture-label',
-        'scheme-select',
+        'nu4-slider', 'layers-group', 'scheme-select',
       ];
       if (testCase !== 'bump') hide.push('sigma-slider', 'H-slider');
       return hide;
@@ -103,6 +117,7 @@ export function createSphereGeometry(device) {
       { value: '0', text: 'h anomaly (h − mean depth)' },
       { value: '1', text: 'vorticity ζ' },
       { value: '2', text: 'raw h' },
+      { value: '6', text: 'tracer q (moisture)' },
     ],
     testCases: TEST_CASES,
     get testCase() { return testCase; },

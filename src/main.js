@@ -233,6 +233,12 @@ function refreshDisplayOptions(sim) {
   if (m !== sim.mode) sim.setMode(m); // previous mode may not exist here
 }
 
+// The gain is reset to geometry.defaultGain by sim on geometry switch / test-case change.
+function syncGain(sim) {
+  gainSlider.value = sim.gain;
+  gainVal.textContent = sim.gain.toFixed(0);
+}
+
 function applyGeometryUI(sim) {
   const g = sim.geometry;
   while (schemeSelect.options.length) schemeSelect.remove(0);
@@ -251,6 +257,7 @@ function applyGeometryUI(sim) {
     caseSelect.value = g.testCase;
   }
   refreshDisplayOptions(sim);
+  syncGain(sim);
   applyHLabels(sim);
   applyHiddenControls(g);
   canvasEl.height = Math.round(CANVAS_W / (g.aspect ?? 1)); // sphere: 2:1 equirectangular map
@@ -413,7 +420,8 @@ async function main() {
   });
 
   caseSelect.addEventListener('change', () => {
-    sim.setTestCase(caseSelect.value); // resets
+    sim.setTestCase(caseSelect.value); // resets (and applies the case's default gain)
+    syncGain(sim);
     applyHiddenControls(sim.geometry);  // visibility can depend on the case (sigma / depth: bump only)
   });
 

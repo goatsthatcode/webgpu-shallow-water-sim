@@ -45,6 +45,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     renderer = createRenderer(device, canvasFormat, geometry, swe, tracer, params);
     swe.uploadIC(sigma);
     tracer.reset();
+    if (geometry.defaultGain != null) gain = geometry.defaultGain; // display default per geometry
     schemeName = wantedScheme && geometry.schemes[wantedScheme] ? wantedScheme : geometry.defaultScheme;
     scheme = makeScheme(schemeName);
   }
@@ -68,15 +69,22 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     if (geometry.paramOverrides) params.set(geometry.paramOverrides());
     params.upload();
 
-    // Geometries without a tracer (sphere): one scheme call for all substeps.
+    // Geometries without a tracer: one scheme call for all substeps.
     if (geometry.supportsTracer === false) {
       scheme.tick(encoder, substeps);
       step += substeps;
       return;
     }
 
-    // Run SWE + tracer one substep at a time so the tracer stays synchronized
-    // with the velocity field and the per-step CFL condition is respected.
+    // SWE + tracer one substep at a time, on both geometries. The semi-Lagrangian tracer has no CFL
+    // limit, so a single tracer step of dt*substeps per frame would be stable, but per substep was
+    // chosen because (1) the tracer then sees the velocity of every step (the sphere scheme only
+    // writes grid u, v at the end of a tick), so trajectories do not depend on the speed slider;
+    // (2) results are independent of how steps are grouped into frames; (3) the explicit
+    // precipitation sink needs k_prec*dt small. Cost on the sphere: one compute pass + output
+    // dispatch + tracer dispatch per substep instead of one pass per frame (measured in the T8a
+    // report, well under 0.1 ms per step on the dev GPU). Trade-off: more interpolations = more SL
+    // smoothing than fewer, longer steps.
     for (let s = 0; s < substeps; s++) {
       scheme.tick(encoder, 1);
       tracer.tick(encoder, scheme.readBuf);
@@ -99,6 +107,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   function setTestCase(id) {
     if (!geometry.setTestCase) throw new Error(`geometry '${geometry.id}' has no test cases`);
     geometry.setTestCase(id);
+    if (geometry.defaultGain != null) gain = geometry.defaultGain; // may depend on the case
     reset();
   }
 
@@ -120,7 +129,8 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   }
 
   // Geometry switch = full reset: grid shapes differ, so all state is rebuilt.
-  // Physics parameters (sliders) are kept. Falls back to the new geometry's
+  // Physics parameters (sliders) are kept, except the display gain, which takes the new
+  // geometry's defaultGain. Falls back to the new geometry's
   // defaultScheme if the current scheme is unsupported. Returns the active scheme.
   function setGeometry(id) {
     if (!geometries[id]) throw new Error(`unknown geometry '${id}'`);

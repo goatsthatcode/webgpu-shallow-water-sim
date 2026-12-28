@@ -1,13 +1,22 @@
-import tracerWGSL from './shaders/tracer.wgsl?raw';
 import { withParams } from './params.js';
 
-const WG_SIZE = 8; // matches @workgroup_size(8, 8) in tracer.wgsl
+const WG_SIZE = 8; // matches @workgroup_size(8, 8) in tracer.wgsl / tracer-sphere.wgsl
 
 // Passive moisture tracer: ping-pong buffers, params, pipeline, and tick.
 // `swe` is the shared SWE state ({ bufs }); `params` is from createParams.
+//
+// Geometry-specific parts come from geometry.tracer (docs/SPEC-T8-tracers.md):
+//   wgsl       advection + source kernel (entry cs_main, @workgroup_size(8, 8); bindings below)
+//   rateScale  converts the slider rates (e_evap, k_prec) to per unit model time (flat 1;
+//              sphere 1/3600 s^-1, i.e. per model hour)
+//   radius     sphere radius in m (sphere only; 0 otherwise)
+//   table      optional Float32Array bound at binding 5 (sphere: Gaussian row table from
+//              sphereGrid().rowTable); a 16-byte dummy otherwise
+// Bindings: 0 Params, 1 SWE state (read), 2 q source, 3 q destination, 4 TracerParams, 5 table.
 export function createTracer(device, geometry, swe, params, initial) {
   const C = GPUShaderStage.COMPUTE;
   const { nx, ny } = geometry;
+  const cfg = geometry.tracer;
   const cellCount = nx * ny;
 
   const bufs = [0, 1].map(i => device.createBuffer({
@@ -15,16 +24,19 @@ export function createTracer(device, geometry, swe, params, initial) {
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   }));
   const tparamsBuf = device.createBuffer({
-    label: 'tracer-params', size: 16,
+    label: 'tracer-params', size: 32,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
+  const table = cfg.table ?? new Float32Array(4);
+  const tableBuf = device.createBuffer({
+    label: 'tracer-table', size: Math.max(16, table.byteLength),
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(tableBuf, 0, table);
 
-  const tscratch = new Float32Array(4);
+  const tscratch = new Float32Array(8);
   function setParams({ e_evap, k_prec, q_sat }) {
-    tscratch[0] = e_evap;
-    tscratch[1] = k_prec;
-    tscratch[2] = q_sat;
-    tscratch[3] = 0;
+    tscratch.set([e_evap, k_prec, q_sat, cfg.rateScale ?? 1, cfg.radius ?? 0, 0, 0, 0]);
     device.queue.writeBuffer(tparamsBuf, 0, tscratch);
   }
   setParams(initial);
@@ -35,13 +47,14 @@ export function createTracer(device, geometry, swe, params, initial) {
     { binding: 2, visibility: C, buffer: { type: 'read-only-storage' } },
     { binding: 3, visibility: C, buffer: { type: 'storage' } },
     { binding: 4, visibility: C, buffer: { type: 'uniform' } },
+    { binding: 5, visibility: C, buffer: { type: 'read-only-storage' } },
   ]});
 
   const pipeline = device.createComputePipeline({
     label: 'tracer',
     layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
     compute: {
-      module: device.createShaderModule({ label: 'tracer', code: withParams(tracerWGSL) }),
+      module: device.createShaderModule({ label: 'tracer', code: withParams(cfg.wgsl) }),
       entryPoint: 'cs_main',
     },
   });
@@ -55,6 +68,7 @@ export function createTracer(device, geometry, swe, params, initial) {
       { binding: 2, resource: { buffer: bufs[tc] } },
       { binding: 3, resource: { buffer: bufs[1 - tc] } },
       { binding: 4, resource: { buffer: tparamsBuf } },
+      { binding: 5, resource: { buffer: tableBuf } },
     ],
   })));
 
@@ -68,7 +82,7 @@ export function createTracer(device, geometry, swe, params, initial) {
       const pass = encoder.beginComputePass({ label: 'tracer' });
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, bgs[cur][sweCur]);
-      pass.dispatchWorkgroups(nx / WG_SIZE, ny / WG_SIZE);
+      pass.dispatchWorkgroups(Math.ceil(nx / WG_SIZE), Math.ceil(ny / WG_SIZE));
       pass.end();
       cur = 1 - cur;
     },
@@ -77,6 +91,6 @@ export function createTracer(device, geometry, swe, params, initial) {
       device.queue.writeBuffer(bufs[1], 0, new Float32Array(cellCount));
       cur = 0;
     },
-    destroy() { bufs.forEach(b => b.destroy()); tparamsBuf.destroy(); },
+    destroy() { bufs.forEach(b => b.destroy()); tparamsBuf.destroy(); tableBuf.destroy(); },
   };
 }

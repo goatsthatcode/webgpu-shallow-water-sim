@@ -1,5 +1,6 @@
 // Equirectangular renderer for the sphere geometry (T7c). Bindings match render.wgsl so
-// src/render.js is shared: 0 = Params, 1 = state buffer (6 blocks), 2 = tracer (unused here).
+// src/render.js is shared: 0 = Params, 1 = state buffer (6 blocks), 2 = tracer q (nlat*nlon, same
+// row-major layout, written by src/shaders/tracer-sphere.wgsl).
 //
 // State layout read here (written by src/schemes/spectral-swe.js after every tick), blocks of
 // width*height f32 (width = nlon, height = nlat), row-major [j*nlon + i], j = 0 SOUTHERNMOST:
@@ -9,8 +10,14 @@
 //   0 — h anomaly:  (h − h_ref)   / H_SCALE   · gain/5     h_ref = Params.h_ref = area-mean h of the IC (m)
 //   1 — vorticity:  zeta          / ZETA_SCALE · gain/5
 //   2 — raw h:      h             / H_RAW      · gain/5    (no reference subtracted)
+//   6 — tracer q:   2·(q / q_sat)·gain/5 − 1                (q = 0 dry -> −1 indigo; at the default
+//                   gain 5, q = q_sat/2 -> 0 and q >= q_sat -> +1 seafoam; a higher gain stretches
+//                   the low-moisture range: at gain 25, q = q_sat/5 already saturates). Unlike the
+//                   flat renderer (which centres on q_sat/2 and multiplies the offset by gain), the
+//                   dry end stays at −1 for every gain, so dry air always reads as dry.
 // The colormap saturates at |value| = 1. Scales are FIXED physical constants (not per case) and
-// gain is normalised to its UI default of 5, so the default gain shows a colour range of
+// gain is normalised to GAIN_REF = 5 (geometry.defaultGain is 5 for WS2/WS5 and 25 for the bump,
+// whose anomaly decays to tens of metres), so gain 5 shows a colour range of
 // ±H_SCALE metres / ±ZETA_SCALE per second regardless of the test case. Tuned on Williamson 5.
 //
 // Map: the canvas is 2:1 (geometry.aspect), x = longitude 0..360 deg left to right, y = latitude
@@ -89,13 +96,13 @@ fn fs(in: VertOut) -> @location(0) vec4f {
     val = field[3u * n + k] / ZETA_SCALE * g;
   } else if params.mode == 2u {
     val = field[k] / H_RAW * g;
+  } else if params.mode == 6u {
+    val = 2.0 * tracer[k] / max(params.q_sat, 0.001) * g - 1.0;
   } else {
     val = (field[k] - params.h_ref) / H_SCALE * g;
   }
 
   var col = colormap(clamp(val, -1.0, 1.0));
   if (on_grid) { col = mix(col, vec3f(1.0), 0.12); }
-  // Statically reference the (unused) tracer binding so the auto layout keeps binding 2.
-  col = col + vec3f(tracer[0] * 0.0);
   return vec4f(col, 1.0);
 }

@@ -41,3 +41,7 @@ Dependencies: T1 -> T2 -> T3 -> T7. T4, T5 are independent (new files only) and 
 
 - Agents must not start another dev server (one is already running on :5173) and must not commit; the lead reviews and commits.
 - WebGPU may not be testable headlessly. Every task must state exactly what was and was not verified, and prefer CPU-reference tests runnable under plain `node` where possible.
+
+## Known limitations / backlog
+
+- Tracer physics and advection accuracy improvements are deferred: see "Deferred" in `docs/SPEC-T8-tracers.md`.
