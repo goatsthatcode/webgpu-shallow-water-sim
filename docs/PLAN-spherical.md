@@ -33,8 +33,8 @@ Dependencies: T1 -> T2 -> T3 -> T7. T4, T5 are independent (new files only) and 
 - [ ] **T4 — WebGPU FFT module.** `src/spectral/fft.js` + WGSL. Batched real-to-complex / complex-to-real 1D FFT along the longitude axis, power-of-two sizes (≥ 64, up to 512), plus a plain-JS CPU reference and tests. Deliverable: round-trip error and comparison vs naive DFT.
 - [ ] **T5 — Legendre transform module.** `src/spectral/legendre.js`: Gauss-Legendre nodes/weights, normalized associated Legendre P_l^m and derivative-weighted H_l^m tables for triangular truncation T, forward (grid->spectral) and inverse as batched matmul in WGSL, plus CPU reference and tests. Deliverable: round-trip grid->spectral->grid error for random band-limited fields, and exact Laplacian eigenvalue check.
 - [ ] **T6 — Spherical harmonic transform (SHT).** Compose T4+T5 into `src/spectral/sht.js`: `analysis(grid) -> coeffs`, `synthesis(coeffs) -> grid`, plus vector synthesis (ζ,δ -> u,v via ψ,χ). Validate on analytic fields (e.g. Y_2^1, solid-body rotation).
-- [ ] **T7 — Sphere geometry + spectral SWE scheme.** Split into T7a (CPU float64 reference solver, Williamson 2 and 5), T7b (GPU kernels and RK4 scheme), T7c (sphere geometry, render, UI). Full spec: `docs/SPEC-T7-sphere-swe.md`.
-- [ ] **T8 — Tracer fixes (both geometries).** Metric-aware advection, no pole wrap on the sphere, struct/slot cleanup, visible precipitation field, consider less diffusive advection and the CFL clamp. Details to be refined after T2.
+- [x] **T7 — Sphere geometry + spectral SWE scheme.** Split into T7a (CPU float64 reference solver, Williamson 2 and 5), T7b (GPU kernels and RK4 scheme), T7c (sphere geometry, render, UI). Full spec: `docs/SPEC-T7-sphere-swe.md`.
+- [ ] **T8 — Tracers (both geometries) + latent-heating feedback.** Split into T8a advection, T8b physics + precip field, T8c display/UI, T8d feedback. Spec: `docs/SPEC-T8-tracers.md`.
 - [ ] **T9 — Docs.** Update README: roadmap (replace the Stage 8 "sphere projection" wording), architecture, controls, geometry recipes.
 
 ## Execution notes
