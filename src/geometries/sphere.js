@@ -1,0 +1,127 @@
+import renderSphereWGSL from '../shaders/render-sphere.wgsl?raw';
+import { createSpectralSWE, SPHERE_EARTH } from '../schemes/spectral-swe.js';
+import { createSweState } from '../swe-state.js';
+import { makeSphereIC, makeCoriolis, TEST_CASES } from './sphere-ic.js';
+import { gaussLegendre } from '../spectral/legendre-cpu.js';
+
+// Resolution: change T / NLAT / NLON together (T85 = 85, 128, 256). Requirements:
+// NLON power of two >= 3T+1, NLAT even >= (3T+1)/2.
+const T    = 42;
+const NLAT = 64;
+const NLON = 128;
+const DT   = 600; // model seconds per step (RK4 stable to ~1500 s at T42; see docs/SPEC-T7)
+
+const DAY = 86400;
+
+// Sphere geometry: single-layer shallow water on a rotating sphere, SI units, spectral solver.
+// Same geometry interface as flat.js, plus the optional members used by sim.js / main.js:
+//   dt                  model seconds per step (sim.simTime = step * dt)
+//   supportsTracer      false: sim.js never runs the tracer
+//   hiddenControls      ids of UI controls main.js hides (whole label group) while active; may be a
+//                       getter (here it depends on the test case)
+//   sliders             { id: {min,max,step,value,name,hint,title,fmt,set(v)} } re-purposes existing
+//                       sliders (H -> mean depth) and drives geometry-only ones (omega-slider);
+//                       sim.setGeometryParam(id, v) calls set(v) then scheme.refreshCoriolis?.()
+//   displayModes        [{value, text}] display options valid here (render-sphere.wgsl modes)
+//   testCases/testCase/setTestCase(id)   IC selector (sim.setTestCase resets)
+//   paramOverrides()    extra Params values written every tick (h_ref = area-mean h of the IC, m)
+//   formatTime(t) / statusInfo()   UI text (time in model days)
+//   aspect              canvas width/height (equirectangular map is 2:1)
+//
+// metricBuf layout (same as flat: 4 f32 per row j, j = 0 southernmost Gaussian row):
+//   (dx_eff, dy_eff, cosphi, f_row) = (a cos(phi_j) 2 pi / nlon, a pi / nlat (mean spacing; Gaussian
+//   rows are only near-uniform), cos(phi_j), 2 Omega sin(phi_j)).
+// Informational only: spectral-swe ignores it (f comes from block 5, since the rotated f of
+// Williamson 2 with alpha != 0 is not a per-row quantity).
+export function createSphereGeometry(device) {
+  const { a, Omega } = SPHERE_EARTH;
+  const { mu } = gaussLegendre(NLAT);
+  const metric = new Float32Array(NLAT * 4);
+  for (let j = 0; j < NLAT; j++) {
+    const c = Math.sqrt(1 - mu[j] * mu[j]);
+    metric.set([a * c * 2 * Math.PI / NLON, a * Math.PI / NLAT, c, 2 * Omega * mu[j]], 4 * j);
+  }
+  const metricBuf = device.createBuffer({
+    label: 'metric', size: metric.byteLength,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(metricBuf, 0, metric);
+
+  let testCase = 'bump';
+  let meanDepth = 0; // set by each IC upload
+  let bumpDepth = 5960; // resting depth of the bump case (m); takes effect on reset
+  let omegaScale = 1;   // rotation rate in units of Earth's; rewrites the f grid live
+  let state = null;
+
+  const geometry = {
+    id: 'sphere',
+    label: 'sphere (spectral)',
+    nx: NLON, ny: NLAT, wrapY: false,
+    dt: DT,
+    aspect: 2,
+    supportsTracer: false,
+    metricBuf,
+    schemes: {
+      'spectral-swe': (d, ctx) => createSpectralSWE(d, { ...ctx, T, dt: DT }),
+    },
+    defaultScheme: 'spectral-swe',
+    renderConfig: { wgsl: renderSphereWGSL },
+    // Flat-model parameters (and the tracer) that have no meaning here are hidden, not greyed out.
+    // Possible later mappings: nu4 <-> spectral filter strength (K, p), scheme select once a
+    // second sphere scheme exists. sigma and the depth slider only act on the bump IC.
+    get hiddenControls() {
+      const hide = [
+        'H2-slider', 'gp-slider', 'f-slider', 'beta-slider', 'Aeq-slider', 'tau-slider',
+        'nu4-slider', 'evap-slider', 'qsat-slider', 'prec-slider', 'layers-group', 'moisture-label',
+        'scheme-select',
+      ];
+      if (testCase !== 'bump') hide.push('sigma-slider', 'H-slider');
+      return hide;
+    },
+    sliders: {
+      'H-slider': {
+        min: 500, max: 10000, step: 100,
+        get value() { return bumpDepth; },
+        name: 'mean depth', hint: '(m, resets run)',
+        title: 'Resting depth of the height-bump case (metres). Changing it resets the run (like σ). WS2/WS5 define their own depths.',
+        fmt: v => String(Math.round(v)),
+        set(v) { bumpDepth = v; },
+      },
+      'omega-slider': {
+        get value() { return omegaScale; },
+        fmt: v => v.toFixed(2),
+        // Rewrites the f grid (block 5 of the state buffer); the run continues.
+        set(v) {
+          omegaScale = v;
+          if (!state) return;
+          const f = makeCoriolis(testCase, { nlat: NLAT, nlon: NLON, omegaScale });
+          device.queue.writeBuffer(state.bufs[0], 5 * NLAT * NLON * 4, f);
+        },
+      },
+    },
+    displayModes: [
+      { value: '0', text: 'h anomaly (h − mean depth)' },
+      { value: '1', text: 'vorticity ζ' },
+      { value: '2', text: 'raw h' },
+    ],
+    testCases: TEST_CASES,
+    get testCase() { return testCase; },
+    setTestCase(id) {
+      if (!TEST_CASES.some(c => c.id === id)) throw new Error(`unknown sphere test case '${id}'`);
+      testCase = id; // takes effect on the next uploadIC (sim.setTestCase resets)
+    },
+    paramOverrides() { return { h_ref: meanDepth }; },
+    formatTime(t) { return (t / DAY).toFixed(2) + ' d'; },
+    statusInfo() { return `T${T} ${testCase} Ω×${omegaScale.toFixed(2)} dt=${DT}s`; },
+    createState() { return (state = createSweState(device, geometry, makeIC)); },
+    destroy() { metricBuf.destroy(); },
+  };
+
+  function makeIC(sigma) {
+    const ic = makeSphereIC(testCase, { nlat: NLAT, nlon: NLON, sigma, omegaScale, bumpDepth });
+    meanDepth = ic.meanDepth;
+    return ic.data;
+  }
+
+  return geometry;
+}

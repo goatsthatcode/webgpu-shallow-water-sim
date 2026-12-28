@@ -32,6 +32,7 @@
     button.layer-active { border-color: #3af; color: #3af; }
     select { background: #111; border: 1px solid #444; color: #aaa; font-family: monospace; font-size: 13px; padding: 3px 6px; border-radius: 3px; cursor: pointer; }
     select:hover { border-color: #3af; }
+    .geo-hidden { display: none !important; } /* control hidden by the active geometry */
   </style>
 </head>
 <body>
@@ -55,6 +56,11 @@
       <select id="geometry-select"></select>
     </label>
     <span class="dim">|</span>
+    <label id="case-label" style="display:none" title="Initial condition (sphere only). Changing it resets. WS2/WS5 are Williamson et al. (1992) cases 2 and 5; the bump case uses the sigma slider for its width.">
+      test case
+      <select id="case-select"></select>
+    </label>
+    <span class="dim" id="case-sep" style="display:none">|</span>
     <label>
       scheme
       <select id="scheme-select">
@@ -63,9 +69,11 @@
       </select>
     </label>
     <span class="dim">|</span>
-    layers
-    <button id="layer1-btn">1-slab</button>
-    <button id="layer2-btn" class="layer-active">2-slab</button>
+    <span id="layers-group" style="display:contents">
+      layers
+      <button id="layer1-btn">1-slab</button>
+      <button id="layer2-btn" class="layer-active">2-slab</button>
+    </span>
   </div>
 
   <!-- Row 2: physics -->
@@ -88,6 +96,12 @@
       <input type="range" id="H2-slider" min="0.02" max="1.0" step="0.02" value="0.25" style="width:110px">
       <span class="val" id="H2-val">0.25</span>
       <span class="dim">c<sub>bt</sub>=<span id="cbt-val">0.71</span></span>
+    </label>
+    <span class="dim">|</span>
+    <label title="Rotation rate in units of Earth's. Rewrites the Coriolis grid live; the run is not reset, so you can watch geostrophic adjustment change.">
+      Ω <span class="hint">(rotation, × Earth)</span>
+      <input type="range" id="omega-slider" min="0" max="3" step="0.05" value="1" style="width:110px">
+      <span class="val" id="omega-val">1.00</span>
     </label>
     <span class="dim">|</span>
     <label title="Coriolis parameter f. L_R = c/f is the Rossby deformation radius.">
@@ -156,7 +170,7 @@
 
   <!-- Row 5: tracer / moisture -->
   <div class="controls-row">
-    moisture
+    <span id="moisture-label">moisture</span>
     <span class="dim">|</span>
     <label title="Evaporation rate. Sets the moisture source at the equator — larger E means faster build-up.">
       E <span class="hint">(evap)</span>

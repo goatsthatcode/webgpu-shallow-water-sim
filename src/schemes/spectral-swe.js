@@ -21,6 +21,8 @@
 // setCur(0): (re)initialize the spectral state by analysing the grid IC in bufs[0] (this is what
 //   sim.reset() calls after uploadIC; it is also called once by the constructor, because sim.js does
 //   not call setCur after building a scheme). PhiBar = area mean of g (h - h_s) (computed on the GPU).
+// refreshCoriolis(): re-read f (block 5) into the scheme's cached copy without touching the state
+//   (f is cached at setCur(0); rewriting block 5 alone has no effect until this is called).
 // setCur(1): ignored (there is no second buffer; sim.setScheme passes the previous scheme's readBuf,
 //   which is always 0 on the sphere).
 //
@@ -200,6 +202,14 @@ export function createSpectralSWE(device, ctx) {
       pass.end();
     },
     get readBuf() { return 0; },
+    // The scheme caches f in its own grid buffer (copied from bufs[0] block 5 only at setCur(0)).
+    // Call after rewriting block 5 to change f mid-run without resetting the state. ic_pw also
+    // writes gridP, which is scratch (rewritten by the first pointwise pass of every step).
+    refreshCoriolis() {
+      const enc = device.createCommandEncoder({ label: 'sswe-refresh-f' });
+      encodeList(enc, [D.icPw], 'sswe-refresh-f');
+      device.queue.submit([enc.finish()]);
+    },
     setCur(c) {
       // Only buffer 0 exists for this scheme; setCur(1) (scheme switch from a ping-pong scheme
       // with readBuf 1) cannot happen on the sphere and is ignored.

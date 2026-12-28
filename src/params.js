@@ -25,6 +25,7 @@ export const SLOTS = {
   g_prime:   [14, 'f32'],
   layerMode: [15, 'u32'],
   q_sat:     [16, 'f32'],
+  h_ref:     [17, 'f32'], // sphere render only: reference depth (m); 0 and unused for flat
 };
 
 // Prepend the shared Params struct to a shader's source.
@@ -33,7 +34,7 @@ export const withParams = src => paramsWGSL + src;
 // Creates the GPU params buffer plus a CPU-side writer.
 //   p.set({ f: 0.1, mode: 2, ... })  stages values
 //   p.upload()                        writes the staged block to the GPU
-export function createParams(device, nx, ny) {
+export function createParams(device, nx, ny, dt = DT) {
   const buf = device.createBuffer({
     label: 'params', size: PARAMS_BYTES,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
@@ -48,7 +49,7 @@ export function createParams(device, nx, ny) {
       (type === 'u32' ? u32 : f32)[slot] = v;
     }
   }
-  set({ width: nx, height: ny, dx: 1.0, dt: DT });
+  set({ width: nx, height: ny, dx: 1.0, dt });
 
   return {
     buf, set,

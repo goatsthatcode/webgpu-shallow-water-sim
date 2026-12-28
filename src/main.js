@@ -34,6 +34,14 @@ const betaVal       = document.getElementById('beta-val');
 const displaySelect = document.getElementById('display-select');
 const gainSlider    = document.getElementById('gain-slider');
 const gainVal       = document.getElementById('gain-val');
+const caseSelect    = document.getElementById('case-select');
+const caseLabel     = document.getElementById('case-label');
+const caseSep       = document.getElementById('case-sep');
+const canvasEl      = document.getElementById('canvas');
+const CANVAS_W      = canvasEl.width;
+
+const omegaSlider = document.getElementById('omega-slider');
+const omegaVal    = document.getElementById('omega-val');
 
 const evapSlider = document.getElementById('evap-slider');
 const evapVal    = document.getElementById('evap-val');
@@ -157,9 +165,74 @@ const SCHEME_LABELS = {
   'rk4':            'RK4 (4th order)',
 };
 
-// Populate the scheme dropdown from the active geometry, disable the controls it
-// declares inapplicable (re-enabling any disabled for a previous geometry).
-let disabledIds = [];
+// ── Geometry-driven control visibility ─────────────────────────────────────
+// A geometry lists the ids of controls that do not apply to it (hiddenControls, array or getter).
+// Hiding an element hides its whole group (the enclosing <label>, or the element itself when it is
+// already a group such as #layers-group), then stray "|" separators and empty rows are tidied.
+const GROUP_SEL = 'label, #layers-group, #moisture-label';
+let hiddenEls = [];
+
+function tidyRows() {
+  for (const row of document.querySelectorAll('.controls-row')) {
+    let lastContent = false, pendingSep = null, anyContent = false;
+    for (const el of row.children) {
+      const isSep = el.classList.contains('dim') && el.textContent.trim() === '|';
+      if (isSep) {
+        if (el.style.display === 'none') continue; // managed by the layer / test-case code
+        el.classList.remove('geo-hidden');
+        if (!lastContent || pendingSep) el.classList.add('geo-hidden'); else pendingSep = el;
+      } else if (getComputedStyle(el).display !== 'none') {
+        lastContent = anyContent = true; pendingSep = null;
+      }
+    }
+    if (pendingSep) pendingSep.classList.add('geo-hidden'); // trailing separator
+    row.classList.toggle('geo-hidden', !anyContent);
+  }
+}
+
+function applyHiddenControls(g) {
+  for (const el of hiddenEls) el.classList.remove('geo-hidden');
+  hiddenEls = [];
+  for (const id of g.hiddenControls ?? []) {
+    const el = document.getElementById(id);
+    const group = el?.closest(GROUP_SEL) ?? el;
+    if (group) { group.classList.add('geo-hidden'); hiddenEls.push(group); }
+  }
+  tidyRows();
+}
+
+// Slider re-purposing: geometry.sliders[id] overrides range/labels/value of an existing slider
+// (sphere: H -> mean depth) or just supplies value + format for a geometry-only one (omega).
+// Without an override the slider shows the flat meaning (restored from the page's own markup).
+const flatH = { min: HSlider.min, max: HSlider.max, step: HSlider.step, title: h1LabelEl.title };
+function applyHLabels(sim) {
+  const o = sim.geometry.sliders?.['H-slider'];
+  if (o) {
+    HSlider.min = o.min; HSlider.max = o.max; HSlider.step = o.step; HSlider.value = o.value;
+    HVal.textContent = o.fmt(o.value);
+    h1Name.textContent = o.name; h1Hint.textContent = o.hint; h1LabelEl.title = o.title;
+    c1Display.style.display = 'none';
+  } else {
+    HSlider.min = flatH.min; HSlider.max = flatH.max; HSlider.step = flatH.step; HSlider.value = sim.H;
+    h1Name.textContent = isTwoLayer ? 'H₁' : 'H';
+    h1Hint.textContent = isTwoLayer ? '(upper depth)' : '(depth)';
+    h1LabelEl.title = isTwoLayer ? 'Mean depth of upper layer. Barotropic wave speed c=√(g·(H₁+H₂)).'
+                                 : 'Mean layer depth. Wave speed c=√H.';
+    c1Display.style.display = isTwoLayer ? 'none' : '';
+    updateHDisplay(sim.H, sim.H2);
+  }
+  const om = sim.geometry.sliders?.['omega-slider'];
+  if (om) { omegaSlider.value = om.value; omegaVal.textContent = om.fmt(om.value); }
+}
+
+// Populate the scheme dropdown from the active geometry and apply its hidden controls.
+// Display dropdown: the geometry's own list if it declares one (sphere), else the layer-mode list.
+function refreshDisplayOptions(sim) {
+  rebuildDisplayOptions(sim.geometry.displayModes ?? (isTwoLayer ? dualLayerOpts : singleLayerOpts));
+  const m = parseInt(displaySelect.value);
+  if (m !== sim.mode) sim.setMode(m); // previous mode may not exist here
+}
+
 function applyGeometryUI(sim) {
   const g = sim.geometry;
   while (schemeSelect.options.length) schemeSelect.remove(0);
@@ -168,9 +241,19 @@ function applyGeometryUI(sim) {
   }
   schemeSelect.value = sim.scheme;
   geometrySelect.value = g.id;
-  for (const id of disabledIds) { const el = document.getElementById(id); if (el) el.disabled = false; }
-  disabledIds = g.disabledControls ?? [];
-  for (const id of disabledIds) { const el = document.getElementById(id); if (el) el.disabled = true; }
+
+  // Test-case selector: only for geometries that define test cases.
+  const hasCases = !!g.testCases;
+  caseLabel.style.display = caseSep.style.display = hasCases ? '' : 'none';
+  if (hasCases) {
+    while (caseSelect.options.length) caseSelect.remove(0);
+    for (const c of g.testCases) caseSelect.add(new Option(c.label, c.id));
+    caseSelect.value = g.testCase;
+  }
+  refreshDisplayOptions(sim);
+  applyHLabels(sim);
+  applyHiddenControls(g);
+  canvasEl.height = Math.round(CANVAS_W / (g.aspect ?? 1)); // sphere: 2:1 equirectangular map
 }
 
 async function main() {
@@ -187,10 +270,9 @@ async function main() {
   const format  = navigator.gpu.getPreferredCanvasFormat();
   context.configure({ device, format, alphaMode: 'opaque' });
 
-  const sim = createSimulation(device, format);
+  const sim = createSimulation(device, format, undefined, 'sphere');
 
   for (const id of Object.keys(geometries)) geometrySelect.add(new Option(id, id));
-  applyGeometryUI(sim);
 
   const info     = adapter.info ?? (await adapter.requestAdapterInfo?.()) ?? {};
   const gpuLabel = info.description || info.vendor || 'gpu';
@@ -221,6 +303,7 @@ async function main() {
   qsatVal.textContent  = sim.q_sat.toFixed(1);
   precSlider.value     = sim.k_prec;
   precVal.textContent  = sim.k_prec.toFixed(1);
+  applyGeometryUI(sim); // after the flat-slider init above: it overrides H / omega for the sphere
 
   // ── Control listeners ────────────────────────────────────────────────────
   pauseBtn.addEventListener('click', () => {
@@ -241,12 +324,26 @@ async function main() {
   });
 
   HSlider.addEventListener('input', () => {
+    const o = sim.geometry.sliders?.['H-slider'];
+    if (o) { // geometry re-purposes this slider (sphere: mean depth, applied on reset)
+      const v = parseFloat(HSlider.value);
+      sim.setGeometryParam('H-slider', v);
+      HVal.textContent = o.fmt(v);
+      sim.reset();
+      return;
+    }
     const H = parseFloat(HSlider.value);
     const H2 = parseFloat(H2Slider.value);
     sim.setH(H);
     updateHDisplay(H, H2);
     updateFDisplay(parseFloat(fSlider.value), H, H2);
     updateGPDisplay(parseFloat(gpSlider.value), H, H2);
+  });
+
+  omegaSlider.addEventListener('input', () => {
+    const v = parseFloat(omegaSlider.value);
+    sim.setGeometryParam('omega-slider', v); // rewrites f live, no reset
+    omegaVal.textContent = sim.geometry.sliders['omega-slider'].fmt(v);
   });
 
   H2Slider.addEventListener('input', () => {
@@ -315,6 +412,11 @@ async function main() {
     applyGeometryUI(sim);
   });
 
+  caseSelect.addEventListener('change', () => {
+    sim.setTestCase(caseSelect.value); // resets
+    applyHiddenControls(sim.geometry);  // visibility can depend on the case (sigma / depth: bump only)
+  });
+
   evapSlider.addEventListener('input', () => {
     const v = parseFloat(evapSlider.value);
     sim.setEEvap(v);
@@ -351,7 +453,10 @@ async function main() {
       sim.render(encoder, context.getCurrentTexture().createView());
       device.queue.submit([encoder.finish()]);
     }
-    status.textContent = `${gpuLabel} | ${sim.nx}×${sim.ny} | t = ${sim.simTime.toFixed(1)}`;
+    const g = sim.geometry;
+    const tText = g.formatTime ? g.formatTime(sim.simTime) : sim.simTime.toFixed(1);
+    const extra = g.statusInfo ? ` | ${g.statusInfo()}` : '';
+    status.textContent = `${gpuLabel} | ${sim.nx}×${sim.ny}${extra} | t = ${tText}`;
     requestAnimationFrame(loop);
   }
 

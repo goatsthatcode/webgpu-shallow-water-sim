@@ -2,6 +2,7 @@ import renderWGSL from '../shaders/render.wgsl?raw';
 import { createLaxFriedrichs } from '../schemes/lax-friedrichs.js';
 import { createRK4 }           from '../schemes/rk4.js';
 import { createSweState }      from '../swe-state.js';
+import { DT }                 from '../params.js';
 
 const NX = 256;
 const NY = 256;
@@ -10,8 +11,10 @@ const NY = 256;
 //
 // Geometry interface:
 //   { id, label, nx, ny, wrapY, metricBuf, createState(), schemes, defaultScheme,
-//     renderConfig, disabledControls, destroy() }
-// disabledControls: optional array of UI element ids main.js disables while active.
+//     renderConfig, hiddenControls, destroy() }
+// Optional members used by sim.js / main.js (see sphere.js for the full list): dt, supportsTracer,
+// displayModes, testCases, paramOverrides(), formatTime(t), statusInfo(), aspect.
+// hiddenControls: optional array of UI element ids main.js hides (with their label group) while active.
 // metricBuf: per-row storage buffer, 4 f32 per row = (dx_eff, dy_eff, cosphi, f_row).
 // For flat these are (1, 1, 1, 0); the beta-plane f_eff stays in the shaders for now.
 export function createFlatGeometry(device) {
@@ -31,10 +34,12 @@ export function createFlatGeometry(device) {
   const geometry = {
     id: 'flat',
     label: 'flat (torus)',
-    disabledControls: [],
+    hiddenControls: ['omega-slider'], // sphere-only rotation-rate slider
     nx: NX,
     ny: NY,
     wrapY: true,
+    dt: DT,              // 0.4, non-dimensional; sim.simTime = step * dt
+    supportsTracer: true,
     metricBuf,
     // Scheme registry for this geometry: name -> factory(device, ctx)
     schemes: {

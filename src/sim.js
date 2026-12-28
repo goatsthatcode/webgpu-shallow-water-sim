@@ -1,5 +1,5 @@
 import { geometries }          from './geometries/index.js';
-import { createParams, DT }   from './params.js';
+import { createParams }       from './params.js';
 import { createTracer }       from './tracer-state.js';
 import { createRenderer }     from './render.js';
 
@@ -40,7 +40,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     geometry = factory(device);
     ({ nx, ny } = geometry);
     swe      = geometry.createState();
-    params   = createParams(device, nx, ny);
+    params   = createParams(device, nx, ny, geometry.dt);
     tracer   = createTracer(device, geometry, swe, params, { e_evap, k_prec, q_sat });
     renderer = createRenderer(device, canvasFormat, geometry, swe, tracer, params);
     swe.uploadIC(sigma);
@@ -65,7 +65,15 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   // ── Tick / render ─────────────────────────────────────────────────────────
   function tick(encoder, substeps = 1) {
     params.set({ step, f, H, nu4, A_eq, tau, beta, gain, mode, H2, g_prime, layerMode, q_sat });
+    if (geometry.paramOverrides) params.set(geometry.paramOverrides());
     params.upload();
+
+    // Geometries without a tracer (sphere): one scheme call for all substeps.
+    if (geometry.supportsTracer === false) {
+      scheme.tick(encoder, substeps);
+      step += substeps;
+      return;
+    }
 
     // Run SWE + tracer one substep at a time so the tracer stays synchronized
     // with the velocity field and the per-step CFL condition is respected.
@@ -85,6 +93,22 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     swe.uploadIC(sigma);
     scheme.setCur(0);
     tracer.reset();
+  }
+
+  // Geometry-specific IC selector (sphere test cases). Changing it resets the state.
+  function setTestCase(id) {
+    if (!geometry.setTestCase) throw new Error(`geometry '${geometry.id}' has no test cases`);
+    geometry.setTestCase(id);
+    reset();
+  }
+
+  // Geometry-declared live parameter (geometry.sliders[id].set), e.g. sphere rotation rate.
+  // The scheme is told to re-read any state-buffer data the geometry rewrote.
+  function setGeometryParam(id, v) {
+    const s = geometry.sliders?.[id];
+    if (!s) throw new Error(`geometry '${geometry.id}' has no parameter '${id}'`);
+    s.set(v);
+    scheme.refreshCoriolis?.();
   }
 
   function setScheme(name) {
@@ -108,11 +132,12 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   }
 
   return {
-    tick, render, reset, setScheme, setGeometry,
+    tick, render, reset, setScheme, setGeometry, setTestCase, setGeometryParam,
     get nx() { return nx; },
     get ny() { return ny; },
     get geometry() { return geometry; },
     get scheme()   { return schemeName; },
+    get testCase() { return geometry.testCase; },
     setF(v)          { f = v; },
     setH(v)          { H = v; },
     setH2(v)         { H2 = v; },
@@ -129,7 +154,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     setKPrec(v)      { k_prec = v; uploadTracerParams(); },
     setQSat(v)       { q_sat  = v; uploadTracerParams(); },
     get step()       { return step; },
-    get simTime()    { return step * DT; },
+    get simTime()    { return step * geometry.dt; },
     get f()          { return f; },
     get H()          { return H; },
     get H2()         { return H2; },
