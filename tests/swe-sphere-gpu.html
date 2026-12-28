@@ -1,0 +1,346 @@
+<!doctype html>
+<meta charset="utf-8"><title>Spherical SWE: GPU vs CPU (T7b)</title>
+<pre id="out">running...</pre>
+<script type="module">
+// T7b validation page. Sections:
+//   1. Legendre forwardH and SHT analysisDivCurl (GPU) vs CPU on random band-limited fields.
+//   2. Scheme IC analysis (setCur(0) from the grid IC in bufs[0]) vs CPU fromGrid (WS2 pi/4, WS5).
+//   3. One tendency evaluation, stage by stage (grid fields, products, spectral div/curl, tendency)
+//      vs swe-sphere-cpu.js tendency(keep=true), on a perturbed WS5 state (+ WS2 alpha=pi/4 info).
+//   4. One RK4 step (k1..k4, stage states, filtered result) vs CPU rk4Step(keep=true).
+//   5. Williamson 2 (alpha = 0, pi/4), 720 steps at dt = 600 s through the scheme interface (tick).
+//   6. Williamson 5, 15 days, vs tests/swe-sphere-ws5-day15.json; mass drift on grid quadrature.
+//   7. Timing: per-step GPU time at T42 and dispatch count.
+// Prints PASS/FAIL per check and a final "RESULT: PASS|FAIL|ERROR". Any WebGPU validation /
+// uncaptured error marks the run FAIL. Query ?quick=1 skips the long runs.
+import { createSHT } from '../src/spectral/sht.js';
+import { createSHTCPU } from '../src/spectral/sht-cpu.js';
+import { buildLegendre, specIndex } from '../src/spectral/legendre-cpu.js';
+import { EARTH, DAY, createSWESphereCPU } from '../src/spectral/swe-sphere-cpu.js';
+import { createSpectralSWE } from '../src/schemes/spectral-swe.js';
+const quick = new URLSearchParams(location.search).has('quick');
+
+const out = document.getElementById('out');
+const log = (s) => { out.textContent += s + '\n'; console.log(s); };
+const T = 42, nlat = 64, nlon = 128;
+let fail = false;
+function check(name, err, tol) {
+  const ok = Number.isFinite(err) && err <= tol; if (!ok) fail = true;
+  log(`${ok ? 'PASS' : 'FAIL'}  ${name.padEnd(64)} ${err.toExponential(3)} (tol ${tol.toExponential(0)})`);
+}
+const info = (s) => log(`      ${s}`);
+// Gated check with a regression gate (bugs give O(1) errors) plus a non-gating report against the
+// T7b target; targets that are missed are listed again at the end (f32 limit, see the report).
+const missed = [];
+function checkT(name, err, gate, target, extra = '') {
+  const ok = Number.isFinite(err) && err <= gate; if (!ok) fail = true;
+  const met = err <= target; if (!met) missed.push(`${name}: ${err.toExponential(3)}`);
+  log(`${ok ? 'PASS' : 'FAIL'}  ${name.padEnd(52)} ${err.toExponential(3)} (gate ${gate.toExponential(0)}; target ${target.toExponential(0)} ${met ? 'met' : 'MISSED'})${extra ? '  ' + extra : ''}`);
+}
+let seed = 11; const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296) * 2 - 1;
+// max |x - ref| / max |ref|
+const rel = (x, ref) => { let d = 0, m = 0; for (let i = 0; i < ref.length; i++) { d = Math.max(d, Math.abs(x[i] - ref[i])); m = Math.max(m, Math.abs(ref[i])); } return d / (m || 1); };
+
+async function main() {
+  out.textContent = '';
+  if (!navigator.gpu) throw new Error('no navigator.gpu');
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw new Error('no adapter');
+  const device = await adapter.requestDevice();
+  device.addEventListener('uncapturederror', (e) => { fail = true; log('GPU ERROR: ' + e.error.message); });
+  device.pushErrorScope('validation');
+  log(`adapter: ${adapter.info ? `${adapter.info.vendor} ${adapter.info.architecture} ${adapter.info.description}` : '?'}${quick ? '  (quick: WS5 15-day run skipped)' : ''}`);
+  const mk = (n, data) => {
+    const b = device.createBuffer({ size: n * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    if (data) device.queue.writeBuffer(b, 0, Float32Array.from(data)); return b;
+  };
+  const readback = async (buf, floats, offsetFloats = 0) => {
+    const rb = device.createBuffer({ size: floats * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const e = device.createCommandEncoder(); e.copyBufferToBuffer(buf, offsetFloats * 4, rb, 0, floats * 4);
+    device.queue.submit([e.finish()]); await rb.mapAsync(GPUMapMode.READ);
+    const r = new Float32Array(rb.getMappedRange().slice(0)); rb.unmap(); rb.destroy(); return r;
+  };
+  const run = (fn) => { const e = device.createCommandEncoder(); fn(e); device.queue.submit([e.finish()]); };
+
+  // ------------------------------------------------------------------ 1. building blocks
+  log('== 1. Legendre forwardH / SHT analysisDivCurl, GPU vs CPU (T42, a = Earth) ==');
+  const a = EARTH.a;
+  const G = createSHT(device, { T, nlat, nlon, a });
+  const C = createSHTCPU({ T, nlat, nlon, a });
+  {
+    const L = buildLegendre(T, nlat);
+    const F = Float64Array.from({ length: (T + 1) * nlat * 2 }, rnd);
+    const ref = new Float64Array(2 * C.ntri);
+    for (let m = 0; m <= T; m++) {
+      const nl = T - m + 1, base = nlat * (m * (T + 1) - m * (m - 1) / 2), co = m * (T + 1) - m * (m - 1) / 2;
+      for (let k = 0; k < nl; k++) {
+        let re = 0, im = 0;
+        for (let j = 0; j < nlat; j++) { const q = L.w[j] / (1 - L.mu[j] ** 2) * L.H[base + j * nl + k], o = 2 * (m * nlat + j); re += q * F[o]; im += q * F[o + 1]; }
+        ref[2 * (co + k)] = re; ref[2 * (co + k) + 1] = im;
+      }
+    }
+    const fb = mk(F.length, F), cb = mk(ref.length);
+    run((e) => G.legendre.forwardH(e, fb, cb));
+    check('legendre.forwardH (H table, w/(1-mu^2)) vs CPU', rel(await readback(cb, ref.length), ref), 1e-5);
+    fb.destroy(); cb.destroy();
+  }
+  const randSpec = (decay = 1) => {
+    const c = new Float64Array(C.specFloats);
+    for (let m = 0; m <= T; m++) for (let l = m; l <= T; l++) {
+      const i = 2 * specIndex(T, l, m), d = decay / (1 + l);
+      c[i] = rnd() * d; c[i + 1] = m === 0 ? 0 : rnd() * d;
+    }
+    return c;
+  };
+  const divOut = mk(C.specFloats), curlOut = mk(C.specFloats), ub = mk(C.gridSize), vb = mk(C.gridSize);
+  async function dcCase(name, u, v) {
+    device.queue.writeBuffer(ub, 0, Float32Array.from(u)); device.queue.writeBuffer(vb, 0, Float32Array.from(v));
+    run((e) => G.analysisDivCurl(e, ub, vb, divOut, curlOut));
+    const ref = C.analysisDivCurl(u, v);
+    check(`analysisDivCurl div  (${name})`, rel(await readback(divOut, C.specFloats), ref.div), 1e-5);
+    check(`analysisDivCurl curl (${name})`, rel(await readback(curlOut, C.specFloats), ref.curl), 1e-5);
+    return ref;
+  }
+  {
+    // (a) band-limited velocity from random psi/chi (u,v = synthesisUV): CPU div/curl reproduce lap chi / lap psi
+    const psi = randSpec(a * 20), chi = randSpec(a * 5);
+    const { u, v } = C.synthesisUV(psi, chi);
+    const ref = await dcCase('u,v = synthesisUV(random psi, chi)', u, v);
+    info(`(CPU sanity: |div - lap chi|/|lap chi| = ${rel(ref.div, C.laplacian(chi)).toExponential(2)}, |curl - lap psi| rel ${rel(ref.curl, C.laplacian(psi)).toExponential(2)})`);
+    // (b) u, v independent random band-limited scalar fields
+    await dcCase('u,v = random band-limited scalars', C.synthesis(randSpec(30)), C.synthesis(randSpec(30)));
+  }
+  [divOut, curlOut, ub, vb].forEach((b) => b.destroy());
+  G.destroy();
+
+  // ------------------------------------------------------------------ scheme helpers
+  const NG = nlat * nlon, DT = 600, FILTER = { K: 1 / (3 * 3600), p: 4 };
+  const mkSW = () => createSWESphereCPU({ T, nlat, nlon, filter: FILTER });
+  // shared state buffers exactly as swe-state.js creates them (STORAGE | COPY_DST) + COPY_SRC for readback
+  const mkBufs = () => [0, 1].map((i) => device.createBuffer({ label: `state-${i}`, size: NG * 6 * 4,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC }));
+  // grid IC -> bufs[0] in the scheme's input convention (h, u, v, -, h_s, f)
+  function uploadIC(bufs, sw, ic) {
+    const d = new Float32Array(6 * NG);
+    d.set(ic.grid.h, 0); d.set(ic.grid.u, NG); d.set(ic.grid.v, 2 * NG);
+    if (ic.grid.hs) d.set(ic.grid.hs, 4 * NG);
+    d.set(sw.fGrid, 5 * NG);
+    device.queue.writeBuffer(bufs[0], 0, d);
+  }
+  const f32 = (x) => Float64Array.from(Float32Array.from(x));
+  const f32state = (s) => ({ zeta: f32(s.zeta), delta: f32(s.delta), phi: f32(s.phi), t: s.t });
+  const wArea = (j) => C.legendre.w[j] / nlon;
+  const integ = (f) => { let s = 0; for (let j = 0; j < nlat; j++) for (let i = 0; i < nlon; i++) s += wArea(j) * f[j * nlon + i]; return s; };
+  function norms(h, hT) { // Williamson normalized l1, l2, linf (Gaussian quadrature)
+    let n1 = 0, d1 = 0, n2 = 0, d2 = 0, ni = 0, di = 0;
+    for (let j = 0; j < nlat; j++) for (let i = 0; i < nlon; i++) {
+      const k = j * nlon + i, d = h[k] - hT[k], w = wArea(j);
+      n1 += w * Math.abs(d); d1 += w * Math.abs(hT[k]); n2 += w * d * d; d2 += w * hT[k] * hT[k];
+      ni = Math.max(ni, Math.abs(d)); di = Math.max(di, Math.abs(hT[k]));
+    }
+    return { l1: n1 / d1, l2: Math.sqrt(n2 / d2), linf: ni / di };
+  }
+  const fmtN = (e) => `l1 ${e.l1.toExponential(3)}  l2 ${e.l2.toExponential(3)}  linf ${e.linf.toExponential(3)}`;
+  const split3 = (x, SF) => ({ zeta: x.subarray(0, SF), delta: x.subarray(SF, 2 * SF), phi: x.subarray(2 * SF, 3 * SF) });
+  const relState = (x, ref) => Math.max(rel(x.zeta, ref.zeta), rel(x.delta, ref.delta), rel(x.phi, ref.phi));
+  const sub = (x, y) => Float64Array.from(x, (v, i) => v - y[i]);
+  const ticks = async (scheme, n, perSubmit = 24) => {
+    for (let done = 0; done < n;) {
+      const e = device.createCommandEncoder(), k = Math.min(perSubmit, n - done);
+      for (let s = 0; s < k; s++) scheme.tick(e, 1);
+      device.queue.submit([e.finish()]); done += k;
+      await device.queue.onSubmittedWorkDone();
+    }
+  };
+
+  // ------------------------------------------------------------------ 2. IC analysis
+  log('\n== 2. setCur(0): analysis of the grid IC in bufs[0] vs CPU fromGrid ==');
+  for (const [name, caseId, alpha] of [['WS2 alpha=pi/4', 'ws2', Math.PI / 4], ['WS5', 'ws5', 0]]) {
+    const sw = mkSW(), ic = sw.makeIC(caseId, { alpha });
+    const bufs = mkBufs(); uploadIC(bufs, sw, ic);
+    const sch = createSpectralSWE(device, { bufs, nx: nlon, ny: nlat });
+    const { SF, buffers: Bf } = sch.debug;
+    const st = split3(await readback(Bf.state, 3 * SF), SF);
+    const pb = (await readback(Bf.cas, 1, SF))[0];
+    check(`${name}: PhiBar (GPU ${pb.toFixed(3)} vs CPU ${ic.PhiBar.toFixed(3)}) rel`, Math.abs(pb - ic.PhiBar) / ic.PhiBar, 1e-6);
+    // delta is analytically 0 for both cases, so its diff is normalized by max|zeta| (same units)
+    const zmax = Math.max(...ic.state.zeta.map(Math.abs));
+    check(`${name}: zeta spectrum vs CPU`, rel(st.zeta, ic.state.zeta), 1e-5);
+    check(`${name}: delta spectrum vs CPU (max|diff| / max|zeta|)`, rel(st.delta, ic.state.delta) * Math.max(...ic.state.delta.map(Math.abs)) / zmax || Math.max(...st.delta.map(Math.abs)) / zmax, 1e-5);
+    check(`${name}: Phi' spectrum vs CPU`, rel(st.phi, ic.state.phi), 1e-5);
+    if (caseId === 'ws5') check(`${name}: Phi_s spectrum vs CPU`, rel(await readback(Bf.cas, SF), ic.phisSpec), 1e-5);
+    const o = await readback(bufs[0], 6 * NG);
+    check(`${name}: output h (block 0) vs CPU heightGrid(state0) (rel)`, rel(o.subarray(0, NG), sw.heightGrid(ic.state)), 1e-6);
+    check(`${name}: output zeta (block 3) vs CPU synthesis(zeta)`, rel(o.subarray(3 * NG, 4 * NG), sw.sht.synthesis(ic.state.zeta)), 1e-5);
+    check(`${name}: blocks 4,5 (h_s, f inputs) untouched`, Math.max(rel(o.subarray(4 * NG, 5 * NG), f32(ic.grid.hs ?? new Float64Array(NG))), rel(o.subarray(5 * NG), f32(sw.fGrid))), 0);
+    sch.destroy(); bufs.forEach((b) => b.destroy());
+  }
+
+  // ------------------------------------------------------------------ 3/4. tendency and one RK4 step
+  const bufsT = mkBufs();
+  const schT = createSpectralSWE(device, { bufs: bufsT, nx: nlon, ny: nlat });
+  const { SF, offs } = schT.debug, BT = schT.debug.buffers;
+  const maxabs = (x) => { let m = 0; for (const v of x) m = Math.max(m, Math.abs(v)); return m; };
+  const maxdiff = (x, y) => { let m = 0; for (let i = 0; i < y.length; i++) m = Math.max(m, Math.abs(x[i] - y[i])); return m; };
+  // Magnitude of the largest constituent term of each spectral quantity (CPU f64), used to express
+  // the GPU error relative to the terms it is computed from ("term-relative"): div(F) is the sum of a
+  // lambda part (from F_lambda) and a mu part (from F_phi); when these nearly cancel, an f32 error
+  // ~1e-7 of the terms is a much larger fraction of the (small) result.
+  function termScales(sw, k) {
+    const S = k.stages, Z = new Float64Array(NG);
+    const sc = (U, V) => { const x = sw.sht.analysisDivCurl(U, Z), y = sw.sht.analysisDivCurl(Z, V);
+      return { div: Math.max(maxabs(x.div), maxabs(y.div)), curl: Math.max(maxabs(x.curl), maxabs(y.curl)) }; };
+    const e = sc(S.etaU, S.etaV), p = sc(S.phiU, S.phiV);
+    const lb = maxabs(S.lapBern), pd = sw.PhiBar * maxabs(k.delta.length ? S.chi.map((x, i) => x * sw.sht.lapEig[i >> 1]) : []);
+    return { divEta: e.div, curlEta: e.curl, divPhi: p.div, keSpec: maxabs(S.keSpec),
+      zeta: e.div, delta: Math.max(e.curl, lb), phi: Math.max(pd, p.div) };
+  }
+  async function loadCPUState(name) {
+    const sw = mkSW(), ic = sw.makeIC('ws5');
+    let st;
+    if (name === 'day1') { st = sw.run(ic.state, DT, 144); }
+    else if (name === 'pert') {
+      st = { zeta: Float64Array.from(ic.state.zeta), delta: Float64Array.from(ic.state.delta), phi: Float64Array.from(ic.state.phi), t: 0 };
+      for (const q of ['zeta', 'delta', 'phi']) for (let i = 0; i < st[q].length; i++) st[q][i] += 1e-3 * rnd() * (q === 'phi' ? 1e3 : 1e-5);
+      st.phi[0] = st.phi[1] = 0;
+    } else { const ic2 = sw.makeIC('ws2', { alpha: Math.PI / 4 }); st = ic2.state; }
+    st = f32state(st);
+    schT.debug.loadCase({ PhiBar: sw.PhiBar, phisSpec: sw.phisSpec, phisGrid: sw.phisGrid, fGrid: sw.fGrid });
+    schT.debug.loadState(st);
+    return { sw, st };
+  }
+  const STATES = [['day1', 'WS5 day 1 (CPU-evolved)'], ['pert', 'WS5 t=0 + 1e-3 random perturbation (T7a test state)']];
+  async function tendencyCase(key, name) {
+    const { sw, st } = await loadCPUState(key);
+    run((e) => schT.debug.encodeStage0(e, true));
+    const ref = sw.tendency(st, true), S = ref.stages, ts = termScales(sw, ref);
+    const gG = await readback(BT.gridG, 4 * NG), gP = await readback(BT.gridP, 5 * NG), dbg = await readback(BT.work, 7 * SF, offs.dbg);
+    const fld = (buf, q, n) => buf.subarray(q * n, (q + 1) * n);
+    log(`  -- ${name}`);
+    const grid = [['grid u', fld(gG, 0, NG), S.u], ['grid v', fld(gG, 1, NG), S.v], ['grid zeta', fld(gG, 2, NG), S.zetaG], ['grid Phi\'', fld(gG, 3, NG), S.phiG],
+      ['eta u', fld(gP, 0, NG), S.etaU], ['eta v', fld(gP, 1, NG), S.etaV], ['Phi\' u', fld(gP, 2, NG), S.phiU], ['Phi\' v', fld(gP, 3, NG), S.phiV], ['KE', fld(gP, 4, NG), S.ke]];
+    for (const [q, x, r] of grid) if (key === 'ws2') info(`${q.padEnd(20)} rel ${rel(x, r).toExponential(3)}`); else check(`${key}: ${q}`, rel(x, r), 1e-5);
+    const spec = [['divEta', 0, S.divEta, ts.divEta], ['curlEta', 1, S.curlEta, ts.curlEta], ['divPhi', 2, S.divPhi, ts.divPhi], ['keSpec', 3, S.keSpec, ts.keSpec],
+      ['d zeta/dt', 4, ref.zeta, ts.zeta], ['d delta/dt', 5, ref.delta, ts.delta], ["d Phi'/dt", 6, ref.phi, ts.phi]];
+    for (const [q, i, r, scale] of spec) {
+      const x = fld(dbg, i, SF), plain = rel(x, r), trel = maxdiff(x, r) / scale;
+      if (key === 'ws2') { info(`${q.padEnd(20)} rel ${plain.toExponential(3)}   term-relative ${trel.toExponential(3)}  (|result|/|largest term| = ${(maxabs(r) / scale).toExponential(2)})`); continue; }
+      checkT(`${key}: ${q}`, plain, 3e-4, 1e-5, `[term-rel ${trel.toExponential(2)}, |res|/|term| ${(maxabs(r) / scale).toExponential(1)}]`);
+    }
+  }
+  log('\n== 3. one tendency evaluation, stage by stage, GPU vs CPU ==');
+  info('All diffs are max|diff|/max|ref| per field, same f32-rounded state on both sides. Spectral rows also');
+  info('show term-relative = max|diff| / max|largest constituent term| and |result|/|largest term| (see termScales).');
+  await tendencyCase('day1', STATES[0][1]);
+  await tendencyCase('pert', STATES[1][1]);
+  log('  -- WS2 alpha=pi/4 at t=0 (steady: tendencies are pure cancellation residuals; informational)');
+  await tendencyCase('ws2', 'WS2');
+
+  log('\n== 4. one RK4 step (dt = 600 s, filter on), GPU vs CPU rk4Step ==');
+  for (const [key, name] of STATES) {
+    log(`  -- ${name}`);
+    const { sw, st } = await loadCPUState(key);
+    run((e) => schT.debug.encodeStep(e, true));
+    const ref = sw.rk4Step(st, DT, true), S = ref.stages;
+    const dbg = await readback(BT.work, 4 * 7 * SF, offs.dbg);
+    for (let s = 0; s < 4; s++) {
+      const kr = S[`k${s + 1}`], ts = termScales(sw, kr);
+      const k = { zeta: dbg.subarray((s * 7 + 4) * SF, (s * 7 + 5) * SF), delta: dbg.subarray((s * 7 + 5) * SF, (s * 7 + 6) * SF), phi: dbg.subarray((s * 7 + 6) * SF, (s * 7 + 7) * SF) };
+      const plain = relState(k, kr), trel = Math.max(...['zeta', 'delta', 'phi'].map((q) => maxdiff(k[q], kr[q]) / ts[q]));
+      checkT(`${key}: k${s + 1} (max over zeta, delta, Phi')`, plain, 3e-4, 1e-5, `[term-rel ${trel.toExponential(2)}]`);
+    }
+    check(`${key}: stage state s3 (= s_n + dt/2 k2, work slot A)`, relState(split3(await readback(BT.work, 3 * SF, offs.A), SF), S.s3), 1e-5);
+    check(`${key}: stage state s4 (= s_n + dt k3, work slot B)`, relState(split3(await readback(BT.work, 3 * SF, offs.B), SF), S.s4), 1e-5);
+    const gs = split3(await readback(BT.state, 3 * SF), SF);
+    check(`${key}: state after one step (filtered) vs CPU`, relState(gs, ref), 1e-5);
+    const inc = (x) => ({ zeta: sub(x.zeta, st.zeta), delta: sub(x.delta, st.delta), phi: sub(x.phi, st.phi) });
+    info(`${key}: increment (s_{n+1} - s_n) max rel diff vs CPU: ${relState(inc(gs), inc(ref)).toExponential(3)} (informational)`);
+  }
+  schT.destroy(); bufsT.forEach((b) => b.destroy());
+
+  // ------------------------------------------------------------------ 5. Williamson 2
+  log('\n== 5. Williamson 2, T42, dt = 600 s, 720 steps (5 days) on the GPU via scheme.tick ==');
+  for (const alpha of [0, Math.PI / 4]) {
+    const sw = mkSW(), ic = sw.makeIC('ws2', { alpha });
+    const bufs = mkBufs(); uploadIC(bufs, sw, ic);
+    const sch = createSpectralSWE(device, { bufs, nx: nlon, ny: nlat });
+    const tag = `alpha=${alpha ? 'pi/4' : '0'}`;
+    const h0 = (await readback(bufs[0], NG));
+    info(`${tag}: t=0 (after setCur analysis, f32): ${fmtN(norms(h0, ic.hExact))}`);
+    const t0 = performance.now();
+    await ticks(sch, 720);
+    const h = await readback(bufs[0], NG), e = norms(h, ic.hExact);
+    info(`${tag}: day 5: ${fmtN(e)}   (${((performance.now() - t0) / 1000).toFixed(2)} s wall)`);
+    check(`WS2 ${tag}: normalized l2(h) after 720 steps`, e.l2, 1e-4);
+    sch.destroy(); bufs.forEach((b) => b.destroy());
+  }
+
+  // ------------------------------------------------------------------ 6. Williamson 5
+  if (!quick) {
+    log('\n== 6. Williamson 5, 15 days (2160 steps) on the GPU vs tests/swe-sphere-ws5-day15.json ==');
+    const snap = await (await fetch('./swe-sphere-ws5-day15.json')).json();
+    const sw = mkSW(), ic = sw.makeIC('ws5');
+    const bufs = mkBufs(); uploadIC(bufs, sw, ic);
+    const sch = createSpectralSWE(device, { bufs, nx: nlon, ny: nlat });
+    const hsT = Float64Array.from(await readback(sch.debug.buffers.phisGrid, NG), (x) => x / sw.g);
+    const depth = (h) => Float64Array.from(h, (x, k) => x - hsT[k]);
+    const m0 = integ(depth(await readback(bufs[0], NG)));
+    const t0 = performance.now();
+    let maxDrift = 0;
+    for (let day = 1; day <= 15; day++) {
+      await ticks(sch, 144);
+      const h = await readback(bufs[0], NG), md = (integ(depth(h)) - m0) / m0;
+      maxDrift = Math.max(maxDrift, Math.abs(md));
+      if (day % 5 === 0) { let mn = Infinity, mx = -Infinity; for (const x of h) { mn = Math.min(mn, x); mx = Math.max(mx, x); } info(`day ${day}: h in [${mn.toFixed(2)}, ${mx.toFixed(2)}] m, mass drift (grid quadrature) ${md.toExponential(2)}`); }
+    }
+    info(`15 days in ${((performance.now() - t0) / 1000).toFixed(1)} s wall (incl. daily readbacks)`);
+    const h = await readback(bufs[0], NG);
+    const samples = [];
+    for (let j = 2; j < nlat; j += 4) for (let i = 0; i < nlon; i += 8) samples.push(h[j * nlon + i]);
+    let dmax = 0, d2 = 0;
+    samples.forEach((x, k) => { const d = x - snap.hSamples[k]; dmax = Math.max(dmax, Math.abs(d)); d2 += d * d; });
+    let mn = Infinity, mx = -Infinity; for (const x of h) { mn = Math.min(mn, x); mx = Math.max(mx, x); }
+    const mean = integ(h), l2 = Math.sqrt(integ(Float64Array.from(h, (x) => x * x)));
+    info(`GPU day-15 h: mean ${mean.toFixed(4)} (CPU ${snap.norms.mean.toFixed(4)}), l2 ${l2.toFixed(4)} (CPU ${snap.norms.l2.toFixed(4)}), min ${mn.toFixed(3)} (CPU ${snap.norms.min.toFixed(3)}), max ${mx.toFixed(3)} (CPU ${snap.norms.max.toFixed(3)})`);
+    info(`256 h samples vs CPU snapshot: max |diff| ${dmax.toFixed(4)} m, rms ${Math.sqrt(d2 / samples.length).toFixed(4)} m`);
+    const st = split3(await readback(sch.debug.buffers.state, 3 * sch.debug.SF), sch.debug.SF);
+    const lo = (l, m) => [st.phi[2 * specIndex(T, l, m)], st.phi[2 * specIndex(T, l, m) + 1]];
+    for (const key of ['l1m0', 'l2m0', 'l2m2', 'l6m4']) { const [l, m] = key.match(/\d+/g).map(Number); const g = lo(l, m), r = snap.phiSpecLowOrder[key]; info(`Phi' ${key}: GPU (${g[0].toFixed(4)}, ${g[1].toFixed(4)})  CPU (${r[0].toFixed(4)}, ${r[1].toFixed(4)})`); }
+    info(`Phi'_00 at day 15 (GPU spectral mass, should stay 0): ${st.phi[0].toExponential(3)} m^2/s^2`);
+    check('WS5 stable 15 days (finite, h within 1% of CPU min/max)', Number.isFinite(mean) && Math.abs(mn - snap.norms.min) < 0.01 * snap.norms.min && Math.abs(mx - snap.norms.max) < 0.01 * snap.norms.max ? 0 : 1, 0);
+    check('WS5 day-15 normalized l2 of h-sample diff vs CPU', Math.sqrt(d2 / samples.length) / snap.norms.l2, 1e-3);
+    check('WS5 max relative mass drift over 15 days (grid quadrature, f32 output)', maxDrift, 1e-6);
+    sch.destroy(); bufs.forEach((b) => b.destroy());
+  }
+
+  // ------------------------------------------------------------------ 7. timing
+  log('\n== 7. timing (T42, WS5 state) ==');
+  {
+    const sw = mkSW(), ic = sw.makeIC('ws5');
+    const bufs = mkBufs(); uploadIC(bufs, sw, ic);
+    const sch = createSpectralSWE(device, { bufs, nx: nlon, ny: nlat });
+    info(`dispatches per RK4 step: ${sch.dispatchesPerStep} (+1 output dispatch per tick), 1 compute pass per tick`);
+    await ticks(sch, 50);
+    const lat = [];
+    for (let n = 0; n < 300; n++) {
+      const t0 = performance.now(), e = device.createCommandEncoder(); sch.tick(e, 1); device.queue.submit([e.finish()]);
+      await device.queue.onSubmittedWorkDone(); lat.push(performance.now() - t0);
+    }
+    lat.sort((x, y) => x - y);
+    info(`per-tick latency (1 step, submit + onSubmittedWorkDone), median over 300: ${lat[150].toFixed(3)} ms (p10 ${lat[30].toFixed(3)}, p90 ${lat[270].toFixed(3)})`);
+    for (const [n, per] of [[300, 1], [300, 10]]) {
+      const t0 = performance.now(), e = device.createCommandEncoder();
+      for (let s = 0; s < n / per; s++) sch.tick(e, per);
+      device.queue.submit([e.finish()]); await device.queue.onSubmittedWorkDone();
+      info(`throughput: ${n} steps in one submission (tick(enc, ${per}) x ${n / per}): ${((performance.now() - t0) / n).toFixed(3)} ms/step`);
+    }
+    sch.destroy(); bufs.forEach((b) => b.destroy());
+  }
+
+  if (missed.length) { log('\nT7b targets missed (non-gating, f32 limit; see report):'); missed.forEach((m) => info(m)); }
+  const err = await device.popErrorScope();
+  if (err) { fail = true; log('GPU VALIDATION ERROR: ' + err.message); }
+  log(fail ? 'RESULT: FAIL' : 'RESULT: PASS');
+}
+main().catch((e) => { log('ERROR: ' + (e.stack || e.message)); log('RESULT: ERROR'); });
+</script>

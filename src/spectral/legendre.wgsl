@@ -10,6 +10,14 @@
 //
 // inverse: dispatch (ceil(NLAT/64), TRUNC+1): thread (j,m) -> dst[m*NLAT+j]
 // forward: dispatch (ceil((TRUNC+1)/64), TRUNC+1): thread (k,m) -> dst[off(m)+k]
+//   (forwardH in legendre.js = this kernel with table = H and wts = w/(1-mu^2))
+//
+// forward_divcurl (own layout; bindings 0 = Pbar table, 1 = wq = w/(1-mu^2), 4..8 below):
+//   A, B grid-side arrays (Fourier-latitude, typically U = u cos(phi), V = v cos(phi), already
+//   scaled by any constant such as 1/a), outputs
+//     div  = sum_j wq_j [ i m A Pbar - B H ]
+//     curl = sum_j wq_j [ i m B Pbar + A H ]
+//   dispatch (ceil((TRUNC+1)/64), TRUNC+1) like forward.
 
 @group(0) @binding(0) var<storage, read> table : array<f32>;
 @group(0) @binding(1) var<storage, read> wts   : array<f32>;
@@ -60,4 +68,37 @@ fn forward(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   dst[2u * (off + k)] = re;
   dst[2u * (off + k) + 1u] = im;
+}
+
+@group(0) @binding(4) var<storage, read> dc_tabH : array<f32>;
+@group(0) @binding(5) var<storage, read> dc_A : array<f32>;
+@group(0) @binding(6) var<storage, read> dc_B : array<f32>;
+@group(0) @binding(7) var<storage, read_write> dc_div : array<f32>;
+@group(0) @binding(8) var<storage, read_write> dc_curl : array<f32>;
+
+@compute @workgroup_size(64)
+fn forward_divcurl(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let k = gid.x;
+  let m = gid.y;
+  if (m > TRUNC) { return; }
+  let nl = TRUNC - m + 1u;
+  if (k >= nl) { return; }
+  let off = spec_offset(m);
+  let base = NLAT * off + k;
+  var ap = vec2<f32>(0.0); var bp = vec2<f32>(0.0);
+  var ah = vec2<f32>(0.0); var bh = vec2<f32>(0.0);
+  for (var j = 0u; j < NLAT; j++) {
+    let p = wts[j] * table[base + j * nl];
+    let h = wts[j] * dc_tabH[base + j * nl];
+    let i = 2u * (m * NLAT + j);
+    let a = vec2<f32>(dc_A[i], dc_A[i + 1u]);
+    let b = vec2<f32>(dc_B[i], dc_B[i + 1u]);
+    ap += p * a; bp += p * b; ah += h * a; bh += h * b;
+  }
+  let mf = f32(m);
+  let o = 2u * (off + k);
+  dc_div[o] = -mf * ap.y - bh.x;
+  dc_div[o + 1u] = mf * ap.x - bh.y;
+  dc_curl[o] = -mf * bp.y + ah.x;
+  dc_curl[o + 1u] = mf * bp.x + ah.y;
 }

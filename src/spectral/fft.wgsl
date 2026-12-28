@@ -6,7 +6,7 @@
 
 override N: u32 = 256u;
 override LOGN: u32 = 8u;
-const WG: u32 = 256u;
+override WG: u32 = 256u; // threads per row (createFFT option wg; same arithmetic for any WG)
 const MAXN: u32 = 512u;
 
 @group(0) @binding(0) var<storage, read> src: array<f32>;

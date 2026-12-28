@@ -1,0 +1,212 @@
+// Spectral shallow-water scheme on the sphere (T7b): GPU port of src/spectral/swe-sphere-cpu.js
+// (vorticity-divergence form, spectral transform method, classical RK4 + integrating-factor
+// hyperdiffusion filter once per step). Kernels: src/spectral/swe-sphere.wgsl (math and layouts
+// documented there and in swe-sphere-cpu.js).
+//
+// createSpectralSWE(device, ctx) -> { tick(encoder, substeps), readBuf, setCur(c), destroy(), ... }
+//   ctx: { bufs, nx, ny }  (as passed by sim.js; paramsBuf/metricBuf are ignored) plus optional
+//        T (default floor((nx-1)/3)), dt (s, default 600), a, g (default SPHERE_EARTH),
+//        filter ({K, p} | null; default K = 1/(3 h), p = 4, same as the T7a CPU solver).
+//   nx = nlon (power of two), ny = nlat (Gaussian rows, j = 0 southernmost).
+//
+// Shared state buffer bufs[0] (6 blocks of nx*ny f32, block b at float offset b*nx*ny, row-major
+// [j*nlon + i]):
+//   INPUT  (read on setCur(0), written by the geometry's IC upload):
+//     block 0 = free-surface height h (m), 1 = u (m/s), 2 = v (m/s),
+//     block 4 = surface height h_s (m; 0 if no topography), 5 = Coriolis parameter f (1/s, full grid,
+//     e.g. 2 Omega sin(phi), or the rotated f for Williamson case 2 with alpha != 0).
+//   OUTPUT (written after every tick and after setCur(0)):
+//     block 0 = h (m) = (PhiBar + Phi')/g + h_s(T-truncated), 1 = u, 2 = v, 3 = zeta (1/s, diagnostic).
+//   Blocks 4 and 5 are never written by the scheme. bufs[1] is not used. readBuf is always 0.
+// setCur(0): (re)initialize the spectral state by analysing the grid IC in bufs[0] (this is what
+//   sim.reset() calls after uploadIC; it is also called once by the constructor, because sim.js does
+//   not call setCur after building a scheme). PhiBar = area mean of g (h - h_s) (computed on the GPU).
+// setCur(1): ignored (there is no second buffer; sim.setScheme passes the previous scheme's readBuf,
+//   which is always 0 on the sphere).
+//
+// Cost per RK4 step (T42): 20 compute dispatches in ONE compute pass per tick (+1 output dispatch per
+// tick); all buffers, pipelines and bind groups are created once. The stage-1 synthesis is reused from
+// the previous step's end-of-step synthesis (which is also what the output kernel reads).
+//
+// RK4: src/shaders/blend.wgsl is NOT reused: it is bound to the flat Params uniform (length
+// width*height*6, flat dt) and would add 4 dispatches + 4 full passes over the state per step. The RK4
+// stage combination is instead fused into the spectral tendency kernel (fwd_tend: each thread owns one
+// coefficient and has its tendency in registers), and the filter into the last stage.
+// setCur(0) submits its own command buffer on device.queue (queue order keeps it after uploadIC's
+// writeBuffer and before the next tick's submit).
+//
+// .debug (validation only, used by tests/swe-sphere-gpu.html): buffers, offs, loadCase, loadState,
+//   encodeStage0, encodeStep (keep=true writes per-stage spectral intermediates to the work buffer at
+//   offs.dbg: per stage 7 fields divEta, curlEta, divPhi, keSpec, dzeta, ddelta, dphi), dispatches.
+
+import sweWGSL from '../spectral/swe-sphere.wgsl?raw';
+import { createFFT } from '../spectral/fft.js';
+import { buildLegendre, triSize, specOffset } from '../spectral/legendre-cpu.js';
+import { validateSHT } from '../spectral/sht-cpu.js';
+
+// Same constants as swe-sphere-cpu.js EARTH (not imported, to keep the CPU solver out of the bundle).
+export const SPHERE_EARTH = { a: 6.37122e6, Omega: 7.292e-5, g: 9.80616 };
+export const SPECTRAL_SWE_DEFAULTS = { dt: 600, filter: { K: 1 / (3 * 3600), p: 4 } };
+
+export function createSpectralSWE(device, ctx) {
+  const { bufs, nx, ny } = ctx;
+  const nlon = nx, nlat = ny;
+  const T = ctx.T ?? Math.floor((nlon - 1) / 3);
+  validateSHT({ T, nlat, nlon });
+  if (nlat % 2) throw new Error('spectral-swe: nlat must be even (north/south folding in swe-sphere.wgsl)');
+  const dt = ctx.dt ?? SPECTRAL_SWE_DEFAULTS.dt;
+  const a = ctx.a ?? SPHERE_EARTH.a, g = ctx.g ?? SPHERE_EARTH.g;
+  const filter = ctx.filter === undefined ? SPECTRAL_SWE_DEFAULTS.filter : ctx.filter;
+
+  const L = buildLegendre(T, nlat);
+  const ntri = triSize(T), SF = 2 * ntri, NG = nlat * nlon, NBINS = nlon / 2 + 1, FSPEC = nlat * NBINS * 2;
+  const SLOT = Math.ceil(3 * SF / 64) * 64; // work-buffer slot stride (floats), 256-byte aligned
+  const fft = createFFT(device, { n: nlon, batch: 5 * nlat, wg: Math.min(256, Math.max(64, nlon / 2)) });
+
+  // ---------------------------------------------------------------- buffers (created once)
+  const owned = [];
+  const mkBuf = (label, floats, data) => {
+    const b = device.createBuffer({ label: 'sswe-' + label, size: Math.max(16, floats * 4),
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    if (data) device.queue.writeBuffer(b, 0, data);
+    owned.push(b);
+    return b;
+  };
+  const tab = new Float32Array(2 * L.P.length);
+  for (let i = 0; i < L.P.length; i++) { tab[2 * i] = L.P[i]; tab[2 * i + 1] = L.H[i]; }
+  const consts = new Float32Array(4 * (nlat + ntri));
+  const cosphi = Float64Array.from(L.mu, (x) => Math.sqrt(1 - x * x));
+  for (let j = 0; j < nlat; j++) {
+    const w = L.w[j], c = cosphi[j];
+    consts.set([w / nlon, w / (a * c * nlon), nlon / (a * c), nlon], 4 * j);
+  }
+  for (let m = 0; m <= T; m++) for (let l = m; l <= T; l++) {
+    const i = specOffset(T, m) + l - m, lap = -l * (l + 1) / (a * a);
+    const filt = filter ? Math.exp(-dt * filter.K * Math.pow(l * (l + 1) / (T * (T + 1)), filter.p)) : 1;
+    consts.set([lap, l === 0 ? 0 : 1 / lap, filt, m], 4 * (nlat + i));
+  }
+  const B = {
+    tab: mkBuf('tab', tab.length, tab),
+    consts: mkBuf('consts', consts.length, consts),
+    state: mkBuf('state', 3 * SF),           // s_n  [zeta | delta | phi']
+    work: mkBuf('work', 3 * SLOT + 4 * 7 * SF), // [stage A | stage B | acc | debug intermediates]
+    cas: mkBuf('case', SF + 4),              // [Phi_s spectral (T-truncated g h_s) | PhiBar]
+    phisGrid: mkBuf('phisGrid', NG),         // synthesis of Phi_s
+    fgrid: mkBuf('fgrid', NG),
+    specIn: mkBuf('specIn', 4 * FSPEC),      // FFT spectra of u, v, zeta, phi' (bins > T stay zero)
+    gridG: mkBuf('gridG', 4 * NG),           // grid u, v, zeta, phi'
+    gridP: mkBuf('gridP', 5 * NG),           // grid eta u, eta v, phi' u, phi' v, KE
+    specOut: mkBuf('specOut', 5 * FSPEC),
+  };
+  const offs = { A: 0, B: SLOT, acc: 2 * SLOT, dbg: 3 * SLOT }; // float offsets in B.work
+  const prm = device.createBuffer({ label: 'sswe-prm', size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(prm, 0, new Float32Array([dt, g, 0, 0]));
+  owned.push(prm);
+
+  // ---------------------------------------------------------------- pipelines + bind groups
+  const module = device.createShaderModule({
+    label: 'swe-sphere',
+    code: `const TRUNC: u32 = ${T}u;\nconst NLAT: u32 = ${nlat}u;\nconst NLON: u32 = ${nlon}u;\nconst SLOT: u32 = ${SLOT}u;\n` + sweWGSL,
+  });
+  const pipe = (entryPoint, constants) => device.createComputePipeline({ label: entryPoint, layout: 'auto', compute: { module, entryPoint, constants } });
+  // entries: binding -> GPUBuffer | { buffer, offset, size }
+  const bind = (p, entries) => device.createBindGroup({
+    layout: p.getBindGroupLayout(0),
+    entries: Object.entries(entries).map(([binding, r]) => ({ binding: +binding, resource: r instanceof GPUBuffer ? { buffer: r } : r })),
+  });
+  // A "dispatch" = closure recording one dispatch into an open compute pass (bind group made once).
+  const disp = (p, entries, x, y = 1) => { const bg = bind(p, entries); return (pass) => { pass.setPipeline(p); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(x, y); }; };
+  const specWG = [Math.ceil(ntri / 64)], gridWG = Math.ceil(NG / 256);
+  const slot = (o) => ({ buffer: B.work, offset: o * 4, size: 3 * SF * 4 });
+
+  const pInv = pipe('inv_leg'), pPw = pipe('pointwise'), pIcPw = pipe('ic_pw'), pIcLeg = pipe('ic_leg'), pOut = pipe('write_out');
+  const inv = (src) => disp(pInv, { 0: B.tab, 1: B.consts, 3: src, 4: B.specIn }, Math.ceil(nlat / 64), T + 1);
+  const D = {
+    invS: inv(B.state), invA: inv(slot(offs.A)), invB: inv(slot(offs.B)),
+    fftI: fft.record('inverse', B.specIn, B.gridG, 4 * nlat),
+    pw: disp(pPw, { 5: B.gridG, 6: B.fgrid, 7: B.gridP }, gridWG),
+    fftF: fft.record('forward', B.gridP, B.specOut, 5 * nlat),
+    out: disp(pOut, { 2: prm, 5: B.gridG, 11: B.cas, 17: B.phisGrid, 18: bufs[0] }, gridWG),
+    icPw: disp(pIcPw, { 2: prm, 12: bufs[0], 13: B.gridP, 14: B.fgrid }, gridWG),
+    icFft: fft.record('forward', B.gridP, B.specOut, 4 * nlat),
+    icLeg: disp(pIcLeg, { 0: B.tab, 1: B.consts, 8: B.specOut, 15: B.state, 16: B.cas }, ...specWG),
+  };
+  const mkFwd = (keep) => [0, 1, 2, 3].map((s) => disp(pipe('fwd_tend', { STAGE: s, KEEP: keep ? 1 : 0 }), {
+    0: B.tab, 1: B.consts, 2: prm, 8: B.specOut, 9: B.state, 10: B.work, 11: B.cas,
+  }, Math.ceil(ntri / 16))); // 16 coefficients per workgroup (JSPLIT = 4 in swe-sphere.wgsl)
+  const fwd = mkFwd(false);
+  let fwdKeep = null; // built lazily (debug only)
+
+  // One RK4 step. Precondition: gridG = synthesis of state (kept by the previous step / init).
+  const stepList = (F) => [
+    D.pw, D.fftF, F[0],                       // k1 (grid of s_n reused)
+    D.invB, D.fftI, D.pw, D.fftF, F[1],       // k2 of stage B
+    D.invA, D.fftI, D.pw, D.fftF, F[2],       // k3 of stage A
+    D.invB, D.fftI, D.pw, D.fftF, F[3],       // k4 of stage B, update + filter s_n in place
+    D.invS, D.fftI,                           // synthesis of s_{n+1}: output + next step's k1 grid
+  ];
+  const prodStep = stepList(fwd);
+
+  function encodeList(encoder, list, label) {
+    const pass = encoder.beginComputePass({ label });
+    for (const d of list) d(pass);
+    pass.end();
+  }
+
+  function init() {
+    const enc = device.createCommandEncoder({ label: 'sswe-init' });
+    encodeList(enc, [D.icPw, D.icFft, D.icLeg], 'sswe-analyse-ic');
+    // Phi_s grid = synthesis of the truncated mountain: run the state synthesis on a scratch
+    // state (stage A) holding (0, 0, Phi_s), then keep its 4th output field.
+    enc.clearBuffer(B.work, offs.A * 4, 3 * SF * 4);
+    enc.copyBufferToBuffer(B.cas, 0, B.work, (offs.A + 2 * SF) * 4, SF * 4);
+    encodeList(enc, [D.invA, D.fftI], 'sswe-synth-phis');
+    enc.copyBufferToBuffer(B.gridG, 3 * NG * 4, B.phisGrid, 0, NG * 4);
+    encodeList(enc, [D.invS, D.fftI, D.out], 'sswe-synth-ic');
+    device.queue.submit([enc.finish()]);
+  }
+  init();
+
+  const debug = {
+    T, nlat, nlon, a, g, dt, ntri, SF, NG, SLOT, offs, buffers: B,
+    dispatches: { ...D, fwd }, // recorded dispatch closures (profiling)
+    // install case constants exactly (bypassing the GPU IC analysis), e.g. from the CPU solver
+    loadCase({ PhiBar, phisSpec, phisGrid, fGrid }) {
+      const c = new Float32Array(SF + 4); c.set(phisSpec); c[SF] = PhiBar;
+      device.queue.writeBuffer(B.cas, 0, c);
+      device.queue.writeBuffer(B.phisGrid, 0, Float32Array.from(phisGrid));
+      device.queue.writeBuffer(B.fgrid, 0, Float32Array.from(fGrid));
+    },
+    loadState({ zeta, delta, phi }) {
+      const s = new Float32Array(3 * SF); s.set(zeta, 0); s.set(delta, SF); s.set(phi, 2 * SF);
+      device.queue.writeBuffer(B.state, 0, s);
+      const enc = device.createCommandEncoder(); encodeList(enc, [D.invS, D.fftI], 'sswe-load'); device.queue.submit([enc.finish()]);
+    },
+    // one tendency evaluation of state (= RK4 stage 1); keep: intermediates -> work[dbg + 0..7*SF)
+    encodeStage0(encoder, keep = true) {
+      encodeList(encoder, [D.pw, D.fftF, (keep ? (fwdKeep ??= mkFwd(true)) : fwd)[0]], 'sswe-stage0');
+    },
+    encodeStep(encoder, keep = true) {
+      encodeList(encoder, stepList(keep ? (fwdKeep ??= mkFwd(true)) : fwd), 'sswe-step');
+    },
+    encodeOutput(encoder) { encodeList(encoder, [D.out], 'sswe-out'); },
+  };
+
+  return {
+    tick(encoder, substeps = 1) {
+      const pass = encoder.beginComputePass({ label: 'spectral-swe' });
+      for (let s = 0; s < substeps; s++) for (const d of prodStep) d(pass);
+      D.out(pass);
+      pass.end();
+    },
+    get readBuf() { return 0; },
+    setCur(c) {
+      // Only buffer 0 exists for this scheme; setCur(1) (scheme switch from a ping-pong scheme
+      // with readBuf 1) cannot happen on the sphere and is ignored.
+      if (c === 0) init();
+    },
+    destroy() { for (const b of owned) b.destroy(); fft.destroy(); },
+    dispatchesPerStep: prodStep.length, dispatchesPerTick: (substeps = 1) => substeps * prodStep.length + 1,
+    T, dt, debug,
+  };
+}

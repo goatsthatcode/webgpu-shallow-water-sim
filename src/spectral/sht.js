@@ -5,6 +5,7 @@
 //   createSHT(device, { T, nlat, nlon, a = 1 }) ->
 //     { analysis(enc, gridBuf, specBuf), synthesis(enc, specBuf, gridBuf),
 //       synthesisUV(enc, psiSpec, chiSpec, uBuf, vBuf),
+//       analysisDivCurl(enc, uBuf, vBuf, divSpec, curlSpec),
 //       laplacian(enc, inSpec, outSpec), invLaplacian(enc, inSpec, outSpec),
 //       laplacianInPlace(enc, spec), invLaplacianInPlace(enc, spec),
 //       vortDiv(enc, psiSpec, chiSpec, zetaSpec, deltaSpec),
@@ -14,6 +15,10 @@
 //   Field = sum_{m=-T..T} c_l^m Pbar_l^m e^{imλ} (c^{-m}=conj c^m); Pbar orthonormal, weights sum 1,
 //   no Condon-Shortley phase. m=0 coefficients must be real (imag ignored by the FFT inverse).
 //   synthesisUV: u = (1/(a cosφ)) ∂χ/∂λ − (1/a) ∂ψ/∂φ ;  v = (1/(a cosφ)) ∂ψ/∂λ + (1/a) ∂χ/∂φ.
+//   analysisDivCurl: grid PHYSICAL (u, v) -> spectral div, curl (same as sht-cpu.js): with U = u cosφ,
+//     V = v cosφ:  div = 1/(a(1-μ²)) ∂U/∂λ + 1/a ∂V/∂μ,  curl = 1/(a(1-μ²)) ∂V/∂λ - 1/a ∂U/∂μ
+//     (∂/∂μ integrated by parts onto H; Legendre forwardDivCurl with weights w/(1-μ²); the cosφ/a
+//     factor is applied per row in the Fourier domain).
 //   zeta = ∇²ψ, delta = ∇²χ (∇² = −l(l+1)/a² per coefficient; inverse maps l=0 -> 0).
 //   Buffers need STORAGE usage; every call records compute passes into the caller's encoder.
 //   Input and output buffers of a call must be different buffers (except *InPlace).
@@ -45,6 +50,7 @@ export function createSHT(device, { T, nlat, nlon, a = 1 }) {
   const phi = Float64Array.from(mu, Math.asin);
   const lon = Float64Array.from({ length: nlon }, (_, i) => 2 * Math.PI * i / nlon);
   const invcos = mkBuf(nlat, Float64Array.from(cosphi, (c) => 1 / (a * c)));
+  const cosOverA = mkBuf(nlat, Float64Array.from(cosphi, (c) => c / a));
   const lapT = new Float64Array(ntri), invLapT = new Float64Array(ntri);
   for (let m = 0, i = 0; m <= T; m++) for (let l = m; l <= T; l++, i++) {
     lapT[i] = -l * (l + 1) / (a * a); invLapT[i] = l === 0 ? 0 : 1 / lapT[i];
@@ -55,7 +61,7 @@ export function createSHT(device, { T, nlat, nlon, a = 1 }) {
     code: `const TRUNC: u32 = ${T}u;\nconst NLAT: u32 = ${nlat}u;\nconst NLON: u32 = ${nlon}u;\n` + shaderSrc,
   });
   const pipe = (entryPoint) => device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint } });
-  const P = { pack: pipe('pack_fwd'), unpack: pipe('unpack_inv'), uv: pipe('uv_combine'), scale: pipe('scale'), scaleIP: pipe('scale_inplace') };
+  const P = { pack: pipe('pack_fwd'), packScaled: pipe('pack_fwd_scaled'), unpack: pipe('unpack_inv'), uv: pipe('uv_combine'), scale: pipe('scale'), scaleIP: pipe('scale_inplace') };
 
   function dispatch(enc, pipeline, bindings, threads) {
     const bg = device.createBindGroup({
@@ -79,18 +85,23 @@ export function createSHT(device, { T, nlat, nlon, a = 1 }) {
     unpack(enc, fl[4], fs); fft.inverse(enc, fs, uBuf);
     unpack(enc, fl[5], fs); fft.inverse(enc, fs, vBuf);
   }
+  function analysisDivCurl(enc, uBuf, vBuf, div, curl) {
+    fft.forward(enc, uBuf, fs); dispatch(enc, P.packScaled, { 0: fs, 1: fl[0], 14: cosOverA }, nlat * (T + 1));
+    fft.forward(enc, vBuf, fs); dispatch(enc, P.packScaled, { 0: fs, 1: fl[1], 14: cosOverA }, nlat * (T + 1));
+    leg.forwardDivCurl(enc, fl[0], fl[1], div, curl);
+  }
   const scale = (enc, tab, src, dst) => dispatch(enc, P.scale, { 11: tab, 12: src, 13: dst }, ntri);
   const scaleIP = (enc, tab, io) => dispatch(enc, P.scaleIP, { 11: tab, 15: io }, ntri);
 
   return {
     T, nlat, nlon, a, ntri, gridFloats: nlat * nlon, specFloats: 2 * ntri,
     mu, w: leg.w, phi, cosphi, lon, legendre: leg, fft,
-    analysis, synthesis, synthesisUV,
+    analysis, synthesis, synthesisUV, analysisDivCurl,
     laplacian: (enc, i, o) => scale(enc, lapBuf, i, o),
     invLaplacian: (enc, i, o) => scale(enc, invLapBuf, i, o),
     laplacianInPlace: (enc, io) => scaleIP(enc, lapBuf, io),
     invLaplacianInPlace: (enc, io) => scaleIP(enc, invLapBuf, io),
     vortDiv(enc, psi, chi, zeta, delta) { scale(enc, lapBuf, psi, zeta); scale(enc, lapBuf, chi, delta); },
-    destroy() { fft.destroy(); leg.destroy(); for (const b of [...scratch, invcos, lapBuf, invLapBuf]) b.destroy(); },
+    destroy() { fft.destroy(); leg.destroy(); for (const b of [...scratch, invcos, cosOverA, lapBuf, invLapBuf]) b.destroy(); },
   };
 }

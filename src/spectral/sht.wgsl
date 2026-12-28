@@ -21,6 +21,21 @@ fn pack_fwd(@builtin(global_invocation_id) gid: vec3<u32>) {
   pf_dst[2u * t + 1u] = pf_src[s + 1u] * inv;
 }
 
+// pack_fwd_scaled: as pack_fwd, additionally scaled by a per-row factor ps_scale[j]
+// (analysisDivCurl uses cos(phi_j)/a: FFT is linear per row, so FFT(u cos)/a = cos/a * FFT(u)).
+@group(0) @binding(14) var<storage, read> ps_scale : array<f32>;
+@compute @workgroup_size(64)
+fn pack_fwd_scaled(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let t = gid.x;
+  if (t >= NLAT * (TRUNC + 1u)) { return; }
+  let m = t / NLAT;
+  let j = t % NLAT;
+  let s = 2u * (j * NBINS + m);
+  let sc = ps_scale[j] / f32(NLON);
+  pf_dst[2u * t] = pf_src[s] * sc;
+  pf_dst[2u * t + 1u] = pf_src[s + 1u] * sc;
+}
+
 // unpack_inv: Fourier-latitude [m][j] -> FFT spectrum [row j][bin k], scaled by NLON, zero for k > T.
 // dispatch ceil(NLAT*NBINS/64)
 @group(0) @binding(2) var<storage, read> ui_src : array<f32>;
