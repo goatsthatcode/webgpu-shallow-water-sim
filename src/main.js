@@ -63,6 +63,8 @@ const lambdaVal    = document.getElementById('lambda-val');
 const lambdaLabel  = document.getElementById('lambda-label');
 const lambdaHint   = document.getElementById('lambda-hint');
 
+const moistureCheck = document.getElementById('moisture-check');
+
 const presetSelect = document.getElementById('preset-select');
 const presetLabel  = document.getElementById('preset-label');
 const presetSep    = document.getElementById('preset-sep');
@@ -108,7 +110,10 @@ const dualLayerOpts = [
   { value: '8', text: 'accumulated precipitation' },
 ];
 
+// Moisture switch (T12): the active sim, so option lists can drop the moisture modes (6-8) while it is off.
+let simRef = null;
 function rebuildDisplayOptions(opts) {
+  if (simRef) opts = opts.filter(o => simRef.isModeAvailable(parseInt(o.value)));
   const curVal = displaySelect.value;
   while (displaySelect.options.length) displaySelect.remove(0);
   for (const { value, text } of opts) {
@@ -116,6 +121,8 @@ function rebuildDisplayOptions(opts) {
   }
   if (opts.some(o => o.value === curVal)) {
     displaySelect.value = curVal;
+  } else {
+    displaySelect.value = opts[0]?.value ?? '0'; // explicit: never leave the browser's implicit selection
   }
 }
 
@@ -194,10 +201,11 @@ const SCHEME_LABELS = {
 };
 
 // ── Geometry-driven control visibility ─────────────────────────────────────
-// A geometry lists the ids of controls that do not apply to it (hiddenControls, array or getter).
+// A geometry lists the ids of controls that do not apply to it (hiddenControls, array or getter);
+// sim.hiddenControls adds the geometry's moistureControls while the moisture switch is off.
 // Hiding an element hides its whole group (the enclosing <label>, or the element itself when it is
 // already a group such as #layers-group), then stray "|" separators and empty rows are tidied.
-const GROUP_SEL = 'label, #layers-group, #moisture-label';
+const GROUP_SEL = 'label, #layers-group';
 let hiddenEls = [];
 
 function tidyRows() {
@@ -218,10 +226,10 @@ function tidyRows() {
   }
 }
 
-function applyHiddenControls(g) {
+function applyHiddenControls(sim) {
   for (const el of hiddenEls) el.classList.remove('geo-hidden');
   hiddenEls = [];
-  for (const id of g.hiddenControls ?? []) {
+  for (const id of sim.hiddenControls) {
     const el = document.getElementById(id);
     const group = el?.closest(GROUP_SEL) ?? el;
     if (group) { group.classList.add('geo-hidden'); hiddenEls.push(group); }
@@ -275,6 +283,9 @@ function fire(el, type) { el.dispatchEvent(new Event(type, { bubbles: true })); 
 function applyPreset(sim, id) {
   const p = sim.geometry.presets?.find(x => x.id === id);
   if (!p) return;
+  // Presets turn moisture on unless they say otherwise (moisture: false), before anything else, so the moisture
+  // sliders / display modes they set are available.
+  setMoistureUI(sim, p.moisture ?? true);
   if (p.layers !== undefined && (p.layers === 2) !== isTwoLayer) (p.layers === 2 ? layer2Btn : layer1Btn).click();
   if (p.scheme && sim.geometry.schemes[p.scheme]) { schemeSelect.value = p.scheme; fire(schemeSelect, 'change'); }
   for (const [sid, v] of Object.entries(p.values ?? {})) {
@@ -301,6 +312,16 @@ function applyLambdaRange(sim) {
   lambdaVal.textContent = fmtLambda(sim, sim.lambda);
   lambdaHint.textContent = `(${lh.unit})`;
   lambdaLabel.title = `${baseTitles.lambda} Units: ${lh.unit}; range 0..${lh.max}.`;
+}
+
+// Moisture switch: checkbox + sim + everything that depends on it (display list and fallback mode, gain,
+// hidden moisture controls and the rows they leave empty). Idempotent.
+function setMoistureUI(sim, on) {
+  moistureCheck.checked = on;
+  sim.setMoisture(on);
+  refreshDisplayOptions(sim); // drops modes 6-8 while off; sim already fell back to mode 0
+  syncGain(sim);
+  applyHiddenControls(sim);
 }
 
 function applyGeometryUI(sim) {
@@ -330,7 +351,7 @@ function applyGeometryUI(sim) {
   refreshDisplayOptions(sim);
   syncGain(sim);
   applyHLabels(sim);
-  applyHiddenControls(g);
+  applyHiddenControls(sim);
   applyViewUI(sim);
 }
 
@@ -367,6 +388,7 @@ async function main() {
   context.configure({ device, format, alphaMode: 'opaque' });
 
   const sim = createSimulation(device, format, undefined, 'sphere');
+  simRef = sim;
 
   for (const id of Object.keys(geometries)) geometrySelect.add(new Option(id, id));
 
@@ -498,6 +520,8 @@ async function main() {
     syncGain(sim);
   });
 
+  moistureCheck.addEventListener('change', () => setMoistureUI(sim, moistureCheck.checked));
+
   presetSelect.addEventListener('change', () => applyPreset(sim, presetSelect.value));
 
   resetBtn.addEventListener('click', () => sim.reset());
@@ -522,7 +546,7 @@ async function main() {
   caseSelect.addEventListener('change', () => {
     sim.setTestCase(caseSelect.value); // resets (and applies the case's default gain)
     syncGain(sim);
-    applyHiddenControls(sim.geometry);  // visibility can depend on the case (sigma / depth: bump only)
+    applyHiddenControls(sim);  // visibility can depend on the case (sigma / depth: bump only)
   });
 
   evapSlider.addEventListener('input', () => {
@@ -584,6 +608,7 @@ async function main() {
     const g = sim.geometry;
     const tText = g.formatTime ? g.formatTime(sim.simTime) : sim.simTime.toFixed(1);
     let extra = g.statusInfo ? ` | ${g.statusInfo()}` : '';
+    if (!sim.moisture) extra += ' | moisture off';
     if (sim.usesCamera) {
       const c = sim.camera;
       extra += ` | view ${c.lon.toFixed(0)}°E ${c.lat.toFixed(0)}°N ×${(1 / (c.dist - 1)).toFixed(1)}${c.roll ? ` tilt ${c.roll.toFixed(0)}°` : ''}`;

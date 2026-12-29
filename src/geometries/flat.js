@@ -5,6 +5,7 @@ import { createRK4 }           from '../schemes/rk4.js';
 import { createSweState }      from '../swe-state.js';
 import { DT }                 from '../params.js';
 import { flatRows, rowInfoF32 } from '../tracer-physics.js';
+import { MOISTURE_CONTROLS, MOISTURE_MODES } from './moisture.js';
 
 const DISPLAY_GAIN = { 6: 5, 7: 8, 8: 5 }; // 7: flat rain is weaker than the sphere's (max ~0.4 vs ~1.2 P_REF at k_evap 0.01), see render.wgsl
 
@@ -14,7 +15,16 @@ const PRESETS = [
     values: { 'f-slider': 0, 'beta-slider': 0, 'Aeq-slider': 0.3, 'tau-slider': 300, 'H-slider': 0.25, 'H2-slider': 0.25,
               'gp-slider': 0.02, 'nu4-slider': 0.01, 'evap-slider': 0.01, 'prec-slider': 2, 'qsat-slider': 1,
               'sigma-slider': 0.1, 'speed-slider': 2, 'lambda-slider': 0 },
-    scheme: 'lax-friedrichs', layers: 2, display: 0 },
+    scheme: 'lax-friedrichs', layers: 2, display: 0, moisture: true },
+  // Plain shallow-water toy (T12): one layer, no moisture (no tracer / precipitation work at all, no latent
+  // heating), RK4 (4th order: least numerical damping, so gravity-wave rings and the adjusted rotating flow
+  // stay crisp; LF visibly smears them), weak rotation f = 0.02 (deformation radius sqrt(H)/f = 25 cells, a
+  // clear geostrophically adjusted core inside the radiating wave rings), no beta, A_eq = 0 (no imposed
+  // equatorial jet band: the only structure is the bump and its waves) with weak relaxation tau 1500, speed 4 steps/frame, display h anomaly (mode 0).
+  { id: 'basic-swe', label: 'basic SWE (1 layer, no moisture)',
+    values: { 'f-slider': 0.02, 'beta-slider': 0, 'Aeq-slider': 0, 'tau-slider': 1500, 'H-slider': 0.25,
+              'nu4-slider': 0.01, 'sigma-slider': 0.1, 'speed-slider': 4, 'lambda-slider': 0 },
+    scheme: 'rk4', layers: 1, display: 0, moisture: false },
   // The flat model is LINEAR (no self-advection), so its flow never stirs by itself: this preset starts from
   // a wide (sigma 0.2), geostrophically adjusted height bump (small H: deformation radius ~ 9 cells, bump
   // ~ 50) that stays put for a long time (tau 1500, f-plane + a little beta), so its rotating flow winds
@@ -24,7 +34,7 @@ const PRESETS = [
     values: { 'f-slider': 0.03, 'beta-slider': 0.002, 'Aeq-slider': 0.3, 'tau-slider': 1500, 'H-slider': 0.08, 'H2-slider': 0.08,
               'gp-slider': 0.02, 'nu4-slider': 0.01, 'evap-slider': 0.003, 'prec-slider': 2, 'qsat-slider': 1,
               'sigma-slider': 0.2, 'speed-slider': 10, 'lambda-slider': 0 },
-    scheme: 'rk4', layers: 2, display: 6 },
+    scheme: 'rk4', layers: 2, display: 6, moisture: true },
 ];
 
 const NX = 256;
@@ -59,6 +69,8 @@ export function createFlatGeometry(device) {
     id: 'flat',
     label: 'flat (torus)',
     hiddenControls: ['omega-slider'], // sphere-only rotation-rate slider
+    moistureControls: MOISTURE_CONTROLS, // additionally hidden while the moisture switch is off (sim.hiddenControls)
+    moistureModes: MOISTURE_MODES,       // display modes unavailable while it is off
     nx: NX,
     ny: NY,
     wrapY: true,

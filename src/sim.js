@@ -31,6 +31,13 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   // source dh1/dt += lambda (P - mean P) (flat, model h units) / dPhi'/dt += g lambda (P - mean P)
   // (sphere, metres; P per second). Units differ per geometry, so it is reset to 0 on geometry switch.
   let lambda = 0;
+  // Moisture switch (T12). Off: no tracer / mass-fixer / mean(P) pass is encoded (no GPU work), latent
+  // heating is inactive (effLambda() = 0 whatever the slider holds, so the SWE fields are bit-identical to
+  // moisture-on with lambda = 0), moisture display modes fall back to mode 0. The tracer buffers stay
+  // allocated (fixed buffer count; geometry switches keep the flag). The tracer/precip/accum fields are
+  // zeroed when switching off (no stale precip can reach a scheme) and again when switching on (dry restart).
+  let moisture = true;
+  const effLambda = () => (moisture ? lambda : 0);
 
   // ── Per-geometry resources (rebuilt by setGeometry) ──────────────────────
   let geometry, nx, ny, swe, params, tracer, renderer, scheme, schemeName;
@@ -56,14 +63,17 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
       bufs: swe.bufs, paramsBuf: params.buf, metricBuf: geometry.metricBuf, nx, ny,
       precip: tracer.precip, diag: tracer.diag, precipRateScale: geometry.tracer?.rateScale ?? 1,
     });
-    s.setLambda?.(lambda); // schemes with their own uniforms (spectral-swe); flat ones read Params.lambda
+    s.setLambda?.(effLambda()); // schemes with their own uniforms (spectral-swe); flat ones read Params.lambda
     return s;
   }
 
   // The tracer computes mean(P) (diag[3]) only for schemes that read it (flat LF/RK4: needsPrecipMean)
   // and only while lambda != 0 (it costs a single-workgroup reduction per step).
   function syncLatent() {
-    tracer.setMeanNeeded(lambda !== 0 && !!scheme.needsPrecipMean);
+    // The refresh inside setMeanNeeded(true) reads Params (nx, ny): before the first tick they were never
+    // uploaded (all zero), which gave diag[3] = NaN and a NaN flat state (lambda set before any step, T12 test).
+    stageParams();
+    tracer.setMeanNeeded(effLambda() !== 0 && !!scheme.needsPrecipMean);
   }
 
   function build(id, wantedScheme) {
@@ -105,7 +115,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
 
   // ── Tick / render ─────────────────────────────────────────────────────────
   function stageParams() {
-    params.set({ step, f, H, nu4, A_eq, tau, beta, gain, mode, H2, g_prime, layerMode, lambda,
+    params.set({ step, f, H, nu4, A_eq, tau, beta, gain, mode, H2, g_prime, layerMode, lambda: effLambda(),
                  q_sat: q_sat * Math.exp(GAMMA) }); // display scale = q_sat at the equator (render shaders normalise q by it)
     if (geometry.paramOverrides) params.set(geometry.paramOverrides());
     params.upload();
@@ -130,6 +140,11 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     // dispatch + tracer dispatch per substep instead of one pass per frame (measured in the T8a
     // report, well under 0.1 ms per step on the dev GPU). Trade-off: more interpolations = more SL
     // smoothing than fewer, longer steps.
+    if (!moisture) { // moisture off: SWE only, no tracer encoded
+      scheme.tick(encoder, substeps);
+      step += substeps;
+      return;
+    }
     for (let s = 0; s < substeps; s++) {
       scheme.tick(encoder, 1);
       tracer.tick(encoder, scheme.readBuf);
@@ -178,6 +193,10 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     if (!geometry.views?.some(v => v.id === id)) throw new Error(`geometry '${geometry.id}' has no view '${id}'`);
     selectView(id);
   }
+
+  const isMoistureMode = (m) => !!geometry.moistureModes?.includes(m);
+  const clampMode = (m) => (!moisture && isMoistureMode(m) ? 0 : m); // geometry's default SWE mode
+  function setDisplayMode(v) { mode = clampMode(v); gain = defaultGainFor(mode); }
 
   function setScheme(name) {
     const prevCur = scheme.readBuf;
@@ -228,17 +247,31 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     setTau(v)        { tau = v; },
     setBeta(v)       { beta = v; },
     setGain(v)       { gain = v; },
-    setMode(v)       { mode = v; },
+    setMode(v)       { mode = clampMode(v); },
     // UI entry point: switches the display mode and applies the geometry's default gain for it
     // (geometry.defaultGainFor(mode)); setMode leaves the gain alone.
-    setDisplayMode(v) { mode = v; gain = defaultGainFor(v); },
+    setDisplayMode,
     setLayerMode(v)  { layerMode = v; },
     setKEvap(v)      { k_evap = v; uploadTracerParams(); },
     setMassFixer(v)  { massFixer = !!v; uploadTracerParams(); },
     setKPrec(v)      { k_prec = v; uploadTracerParams(); },
     setQSat(v)       { q_sat  = v; uploadTracerParams(); },
     // Latent heating lambda (T8d): flat via Params (next tick), sphere via the scheme's own uniform.
-    setLambda(v)     { lambda = v; scheme.setLambda?.(v); syncLatent(); },
+    setLambda(v)     { lambda = v; scheme.setLambda?.(effLambda()); syncLatent(); },
+    // Moisture switch (see `moisture` above). Returns nothing; the caller (main.js) refreshes the UI.
+    setMoisture(on) {
+      on = !!on;
+      if (on === moisture) return;
+      moisture = on;
+      tracer.reset();           // off: drop stale precip; on: start dry (also the mass-fixer reference, which is recomputed each step)
+      scheme.setLambda?.(effLambda());
+      syncLatent();
+      if (!on && isMoistureMode(mode)) setDisplayMode(0);
+    },
+    get moisture()   { return moisture; },
+    // Controls hidden by the active geometry plus, while moisture is off, its moisture controls.
+    get hiddenControls() { return [...(geometry.hiddenControls ?? []), ...(moisture ? [] : geometry.moistureControls ?? [])]; },
+    isModeAvailable(m) { return moisture || !isMoistureMode(m); },
     get step()       { return step; },
     get simTime()    { return step * geometry.dt; },
     get f()          { return f; },

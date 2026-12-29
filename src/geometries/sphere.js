@@ -7,6 +7,7 @@ import { sphereRows, rowInfoF32 } from '../tracer-physics.js';
 import { createSpectralSWE, SPHERE_EARTH } from '../schemes/spectral-swe.js';
 import { createSweState } from '../swe-state.js';
 import { makeSphereIC, makeCoriolis, TEST_CASES } from './sphere-ic.js';
+import { MOISTURE_CONTROLS, MOISTURE_MODES } from './moisture.js';
 import { gaussLegendre } from '../spectral/legendre-cpu.js';
 
 // Resolution: change T / NLAT / NLON together (T85 = 85, 128, 256). Requirements:
@@ -110,6 +111,8 @@ export function createSphereGeometry(device) {
     // sliders apply (T8b: q_sat(T) evaporation / RH_crit precipitation as on flat, rates per model hour).
     // Possible later mappings: nu4 <-> spectral filter strength (K, p), scheme select once a
     // second sphere scheme exists. sigma and the depth slider only act on the bump IC.
+    moistureControls: MOISTURE_CONTROLS, // additionally hidden while the moisture switch is off (sim.hiddenControls)
+    moistureModes: MOISTURE_MODES,       // display modes unavailable while it is off
     get hiddenControls() {
       const hide = [
         'H2-slider', 'gp-slider', 'f-slider', 'beta-slider', 'Aeq-slider', 'tau-slider',

@@ -192,7 +192,9 @@
 
   <!-- Row 5: tracer / moisture -->
   <div class="controls-row">
-    <span id="moisture-label" title="Moisture tracer controls: evaporation, saturation and precipitation (view them with the display modes tracer q, precipitation rate, accumulated precipitation).">moisture</span>
+    <label id="moisture-toggle-label" title="Moisture on/off. On: the passive moisture tracer (evaporation, precipitation, mass fixer) runs every step and the moisture controls and display modes are available. Off: no tracer work at all, the moisture controls and displays are hidden and latent heating is inactive (plain shallow water, identical to moisture on with lambda = 0). Turning it back on starts from dry air (the tracer, precipitation and accumulation fields are zeroed). Kept when switching geometry.">
+      <input type="checkbox" id="moisture-check" checked> moisture
+    </label>
     <span class="dim">|</span>
     <label id="evap-label" title="Evaporation rate: moisture relaxes toward saturation, E = k_evap (q_sat - q). Raise it to moisten the air faster.">
       k<sub>evap</sub> <span class="hint" id="evap-hint">(evaporation)</span>
