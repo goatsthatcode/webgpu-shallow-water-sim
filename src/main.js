@@ -304,8 +304,8 @@ async function main() {
   gainSlider.value     = sim.gain;
   gainVal.textContent  = sim.gain.toFixed(0);
   displaySelect.value  = sim.mode.toString();
-  evapSlider.value     = sim.e_evap;
-  evapVal.textContent  = sim.e_evap.toFixed(3);
+  evapSlider.value     = sim.k_evap;
+  evapVal.textContent  = sim.k_evap.toFixed(3);
   qsatSlider.value     = sim.q_sat;
   qsatVal.textContent  = sim.q_sat.toFixed(1);
   precSlider.value     = sim.k_prec;
@@ -427,7 +427,7 @@ async function main() {
 
   evapSlider.addEventListener('input', () => {
     const v = parseFloat(evapSlider.value);
-    sim.setEEvap(v);
+    sim.setKEvap(v);
     evapVal.textContent = v.toFixed(3);
   });
 

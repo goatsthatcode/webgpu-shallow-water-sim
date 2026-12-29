@@ -1,5 +1,5 @@
 // Passive moisture tracer, FLAT geometry (doubly periodic torus, dx = 1): semi-Lagrangian advection
-// with quasi-monotone bicubic interpolation by the layer-1 velocity, then the source terms.
+// with quasi-monotone bicubic interpolation by the layer-1 velocity, then (tracer-post.wgsl) mass fixer and sources.
 // Float64 reference, operation by operation: flatStep() in src/tracer-sl-cpu.js.
 //
 // State layout of the SWE buffer: [h1 | u1 | v1 | h2 | u2 | v2], each block nx·ny floats (A-grid:
@@ -16,18 +16,19 @@
 // Unconditionally stable: no CFL clamp (the old upwind scheme silently slowed fast flow).
 // The velocity is the one at the new time level (the tracer runs after the SWE step), frozen over dt.
 //
-// Sources (pre-T8 formulas, unchanged; applied after advection, explicit):
-//   evaporation  E = e_evap·max(0, −cos(2πj/ny))   (equatorial half of the domain)
-//   precipitation P = k_prec·max(0, q* − q_sat)
-//   q^{n+1} = max(0, q* + dt·rate_scale·(E − P))   (rate_scale = 1 for flat)
+// This kernel is advection only. The global mass fixer and the moisture sources (q_sat(T) evaporation,
+// RH_crit precipitation, precipitation-rate buffer) run afterwards in src/shaders/tracer-post.wgsl
+// (docs/SPEC-T8-tracers.md, T8b). Reference: flatStep() in src/tracer-sl-cpu.js.
 
 struct TracerParams {
-  e_evap:     f32,  // evaporation rate at the equator
-  k_prec:     f32,  // precipitation rate coefficient
-  q_sat:      f32,  // saturation specific humidity
-  rate_scale: f32,  // converts the rates above to per unit model time (flat: 1)
+  k_evap:     f32,  // evaporation rate coefficient (used by tracer-post.wgsl)
+  k_prec:     f32,  // precipitation rate coefficient (tracer-post.wgsl)
+  q_sat:      f32,  // q_sat0 (tracer-post.wgsl)
+  rate_scale: f32,  // converts the rates above to per unit model time (flat: 1; sphere 1/3600 per s)
   radius:     f32,  // sphere only
-  _p0: f32, _p1: f32, _p2: f32,
+  gamma:      f32,  // q_sat temperature exponent (tracer-post.wgsl)
+  rh_crit:    f32,  // precipitation threshold fraction of q_sat (tracer-post.wgsl)
+  fixer:      f32,  // 1 = global mass fixer on (tracer-post.wgsl)
 }
 
 @group(0) @binding(0) var<uniform>             params:  Params;
@@ -118,11 +119,5 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   }
   let qa = clamp(raw, lo, hi);
 
-  // Sources (pre-T8 formulas). Evaporation: confined to the tropical belt (j near ny/2);
-  // max(0, −cos(2πj/ny)) is positive only in the inner half of the domain, zero at the "poles"
-  // and mid-latitudes, so moisture only reaches the extratropics by advection (filaments).
-  let evap = tparams.e_evap * max(0.0, -cos(2.0 * PI * f32(j) / f32(ny)));
-  // Precipitation: Newtonian relaxation toward q_sat from above.
-  let prec = tparams.k_prec * max(0.0, qa - tparams.q_sat);
-  q_dst[j * nx + i] = max(0.0, qa + params.dt * tparams.rate_scale * (evap - prec));
+  q_dst[j * nx + i] = qa; // advected only; fixer + sources: tracer-post.wgsl
 }

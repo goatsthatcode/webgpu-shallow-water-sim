@@ -33,7 +33,7 @@ async function runCase(device, c) {
   sim.setGPrime(PHYSICS.g_prime); sim.setF(PHYSICS.f); sim.setBeta(PHYSICS.beta);
   sim.setNu4(PHYSICS.nu4); sim.setAEq(PHYSICS.A_eq); sim.setTau(PHYSICS.tau);
   sim.setGain(PHYSICS.gain); sim.setMode(PHYSICS.mode);
-  sim.setEEvap(PHYSICS.e_evap); sim.setKPrec(PHYSICS.k_prec); sim.setQSat(PHYSICS.q_sat);
+  sim.setKEvap(PHYSICS.k_evap); sim.setKPrec(PHYSICS.k_prec); sim.setQSat(PHYSICS.q_sat);
   sim.reset();
 
   // tick() uploads params once per call; use chunks of 10 substeps like a few UI frames.

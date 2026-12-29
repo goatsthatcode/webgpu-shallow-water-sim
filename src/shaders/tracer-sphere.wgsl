@@ -1,5 +1,5 @@
 // Passive moisture tracer, SPHERE geometry (Gaussian lat-lon grid, SI units): semi-Lagrangian
-// advection with quasi-monotone cubic interpolation, then the source terms.
+// advection with quasi-monotone cubic interpolation (mass fixer + sources: tracer-post.wgsl).
 // Float64 reference, operation by operation: sphereStep() in src/tracer-sl-cpu.js.
 //
 // Grid: width = nlon (lambda_i = 2 pi i / nlon), height = nlat Gaussian rows, j = 0 southernmost.
@@ -22,18 +22,19 @@
 //   every cell containing it (src/tracer-sl-cpu.js: otherwise f32 rounding picks the limiter's
 //   neighbour row in zonal flow).
 //
-// Sources (T8a: the flat formulas on the Gaussian rows; T8b replaces them):
-//   E = e_evap·max(0, cos(2 phi))  (= flat max(0, −cos(2πj/ny)) with phi = πj/ny − π/2: belt |phi| < 45°)
-//   P = k_prec·max(0, q* − q_sat);   q^{n+1} = max(0, q* + dt·rate_scale·(E − P)),
-//   rate_scale = 1/3600 s⁻¹ (geometry.tracer.rateScale): slider rates are per model hour.
+// Advection only. The global mass fixer and the moisture sources (q_sat(T) evaporation, RH_crit
+// precipitation, precipitation-rate buffer; rates per model hour via rate_scale) run afterwards in
+// src/shaders/tracer-post.wgsl (docs/SPEC-T8-tracers.md, T8b).
 
 struct TracerParams {
-  e_evap:     f32,
-  k_prec:     f32,
-  q_sat:      f32,
-  rate_scale: f32,  // 1/s per slider rate unit
-  radius:     f32,  // sphere radius a (m)
-  _p0: f32, _p1: f32, _p2: f32,
+  k_evap:     f32,  // evaporation rate coefficient (used by tracer-post.wgsl)
+  k_prec:     f32,  // precipitation rate coefficient (tracer-post.wgsl)
+  q_sat:      f32,  // q_sat0 (tracer-post.wgsl)
+  rate_scale: f32,  // converts the rates above to per unit model time (flat: 1; sphere 1/3600 per s)
+  radius:     f32,  // sphere only
+  gamma:      f32,  // q_sat temperature exponent (tracer-post.wgsl)
+  rh_crit:    f32,  // precipitation threshold fraction of q_sat (tracer-post.wgsl)
+  fixer:      f32,  // 1 = global mass fixer on (tracer-post.wgsl)
 }
 
 @group(0) @binding(0) var<uniform>             params:  Params;
@@ -175,7 +176,5 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   }
   let qa = clamp(raw, lo, hi);
 
-  let evap = tparams.e_evap * max(0.0, cos(2.0 * phj));
-  let prec = tparams.k_prec * max(0.0, qa - tparams.q_sat);
-  q_dst[k] = max(0.0, qa + dt * tparams.rate_scale * (evap - prec));
+  q_dst[k] = qa; // advected only; fixer + sources: tracer-post.wgsl
 }

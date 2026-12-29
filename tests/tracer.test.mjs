@@ -5,11 +5,14 @@
 //      (solid-body rotation about a tilted / equatorial axis, compared with the exact rotation);
 //   3. flat translation of a Gaussian (SL vs the pre-T8a upwind scheme, same test);
 //   4. Williamson case 1 (cosine bell, solid-body rotation) at T42 grid, dt = 600 s, one revolution,
-//      alpha = 0, pi/4, pi/2. --quick skips 3 and 4.
+//      alpha = 0, pi/4, pi/2, without and with the T8b global mass fixer. --quick skips 3 and 4.
+//   5. (T8b) moisture physics: q_sat(T), single-cell relaxation, precipitation threshold, q >= 0,
+//      global budget sum(E) - sum(P) = d/dt sum(q) on a quiescent flow (flat and sphere).
 import {
-  cubicWeightsUniform, cubicWeights, flatDeparture, cubicFlat, flatStep, flatSources,
-  sphereGrid, sphereLocate, cart, latlon, cubicSphere, sphereDeparture, sphereStep, sphereSources,
+  cubicWeightsUniform, cubicWeights, flatDeparture, cubicFlat, flatStep,
+  sphereGrid, sphereLocate, cart, latlon, cubicSphere, sphereDeparture, sphereStep,
 } from '../src/tracer-sl-cpu.js';
+import { GAMMA, RH_CRIT, flatTproxy, sphereTproxy, qSat, moistureSources, flatRows, sphereRows } from '../src/tracer-physics.js';
 import { williamson1, sphereNorms, flatTranslation, flatNorms, upwindStep, fmtNorms, FLAT_T, EARTH_A, W1 } from './tracer-cases.js';
 
 const quick = process.argv.includes('--quick');
@@ -59,9 +62,6 @@ const info = (s) => console.log('INFO  ' + s);
   const li = cubicFlat(stp, nx, ny, 10.4, 3);
   check('flat limiter: raw cubic overshoots at a step (raw - 1 > 0)', li.raw > 1 ? 0 : 1, 0);
   check('flat limiter: clamped value within corner [min, max]', Math.max(li.val - li.hi, li.lo - li.val, 0), 0);
-  check('flat sources: q >= 0 and evaporation only in the equatorial half',
-    Math.abs(flatSources(0, 0, 256, 0.4, { e_evap: 0.01, k_prec: 2, q_sat: 1 })) +
-    Math.abs(flatSources(0, 128, 256, 0.4, { e_evap: 0.01, k_prec: 2, q_sat: 1 }) - 0.004), 1e-15);
 }
 
 // ── 2. sphere math ───────────────────────────────────────────────────────────────────────────────
@@ -139,9 +139,6 @@ const G = sphereGrid(64, 128);
     // 2 pi / 128 = 0.049 rad grid spacing; displacement per step w dt a = 2.2e-3 rad
     check(`sphere departure vs exact rotation, alpha=${(alpha / Math.PI).toFixed(2)}pi (rad)`, emax, 1e-6);
   }
-  check('sphere sources: evaporation belt |phi| < 45 deg, q >= 0',
-    Math.abs(sphereSources(0, 0.9, 600, { e_evap: 1, k_prec: 1, q_sat: 1, rateScale: 1 / 3600 })) +
-    Math.abs(sphereSources(0, 0, 600, { e_evap: 1, k_prec: 1, q_sat: 1, rateScale: 1 / 3600 }) - 1 / 6), 1e-15);
 }
 
 if (!quick) {
@@ -174,18 +171,113 @@ if (!quick) {
   // ── 4. Williamson 1 ────────────────────────────────────────────────────────────────────────────
   for (const alpha of [0, Math.PI / 4, Math.PI / 2]) {
     const c = williamson1(G, alpha);
-    let q = c.q;
-    const t0 = Date.now();
-    for (let s = 0; s < c.steps; s++) q = sphereStep(G, q, c.u, c.v, { dt: W1.dt, a: EARTH_A });
-    const r = sphereNorms(G, q, c.q);
-    const tag = `W1 alpha=${(alpha / Math.PI).toFixed(2)}pi`;
-    info(`${tag}, ${c.steps} steps (12 days), CPU f64: ${fmtNorms(r)}  (${Date.now() - t0} ms)`);
-    check(`${tag}: no new extrema (min >= 0, max <= h0)`, Math.max(0, -r.min, r.max - W1.h0), 0);
-    // Regression guards, not accuracy targets. Measured (T8a): l2 0.26-0.30, mass +1.5% .. +6.7%. The
-    // error is dominated by the quasi-monotone clamp eroding the smooth peak at the small Courant number
-    // (u0 dt / dx ~ 0.074): without the clamp l2 ~ 0.21 and mass drift < 1e-2 (see the T8a report).
-    check(`${tag}: normalized l2 < 0.35 (regression guard)`, r.l2, 0.35);
-    check(`${tag}: |mass drift| < 0.1 (regression guard)`, Math.abs(r.mass), 0.1);
+    const res = {};
+    for (const fixer of [false, true]) {
+      let q = c.q;
+      const t0 = Date.now();
+      for (let s = 0; s < c.steps; s++) q = sphereStep(G, q, c.u, c.v, { dt: W1.dt, a: EARTH_A, fixer });
+      const r = sphereNorms(G, q, c.q);
+      res[fixer] = r;
+      const tag = `W1 alpha=${(alpha / Math.PI).toFixed(2)}pi fixer ${fixer ? 'ON ' : 'OFF'}`;
+      info(`${tag}, ${c.steps} steps (12 days), CPU f64: ${fmtNorms(r)}  (${Date.now() - t0} ms)`);
+      if (!fixer) {
+        check(`${tag}: no new extrema (min >= 0, max <= h0)`, Math.max(0, -r.min, r.max - W1.h0), 0);
+        // Regression guards, not accuracy targets. Measured (T8a): l2 0.26-0.30, mass +1.5% .. +6.7%. The
+        // error is dominated by the quasi-monotone clamp eroding the smooth peak at the small Courant number
+        // (u0 dt / dx ~ 0.074): without the clamp l2 ~ 0.21 and mass drift < 1e-2 (see the T8a report).
+        check(`${tag}: normalized l2 < 0.35 (regression guard)`, r.l2, 0.35);
+        check(`${tag}: |mass drift| < 0.1 (regression guard)`, Math.abs(r.mass), 0.1);
+      } else {
+        // T8b mass fixer: multiplicative rescale to the pre-advection total each step (target 1e-3).
+        check(`${tag}: q >= 0 and max <= h0 (fixer only scales down: drift was positive)`, Math.max(0, -r.min, r.max - W1.h0), 0);
+        check(`${tag}: |mass drift| < 1e-3`, Math.abs(r.mass), 1e-3);
+        check(`${tag}: normalized l2 < 0.35 (regression guard)`, r.l2, 0.35);
+      }
+    }
+  }
+}
+
+// ── 5. moisture physics (T8b) ─────────────────────────────────────────────────────────────────────
+{
+  const par = (o) => ({ k_evap: 0.05, k_prec: 2, q_sat: 1, ...o });
+  // q_sat(T): warm tropics / cold poles, ratio exp(2 GAMMA); both geometries share the shape.
+  const ratioFlat = qSat(1, flatTproxy(128, 256)) / qSat(1, flatTproxy(0, 256));
+  check('q_sat equator/pole ratio (flat) = exp(2 gamma) = 7.39, in the 5-10x target', Math.abs(ratioFlat - Math.exp(2 * GAMMA)) + (ratioFlat >= 5 && ratioFlat <= 10 ? 0 : 1), 1e-12);
+  const Gs = sphereGrid(64, 128);
+  const ratioSph = qSat(1, sphereTproxy(Gs.phi[32])) / qSat(1, sphereTproxy(Gs.phi[63]));
+  info(`q_sat equatorial row / outermost Gaussian row (sphere) = ${ratioSph.toFixed(3)} (exp(2 gamma) = ${Math.exp(2 * GAMMA).toFixed(3)} at the exact poles)`);
+  check('sphere Tproxy cos(2 phi) == flat -cos(2 pi j/ny) with phi = pi j/ny - pi/2',
+    Math.max(...Array.from({ length: 64 }, (_, j) => Math.abs(sphereTproxy(Math.PI * j / 64 - Math.PI / 2) - flatTproxy(j, 64)))), 1e-14);
+
+  // single cell relaxes to q_sat from dry (no precipitation); with precipitation it settles at the
+  // fixed point of the discrete map.
+  const Tp = 0.4, qs = qSat(1, Tp);
+  let q = 0;
+  for (let n = 0; n < 4000; n++) q = moistureSources(q, Tp, par({ k_prec: 0 }), 0.4).q;
+  check('single cell: dry -> q_sat (k_prec = 0, 4000 steps)', Math.abs(q - qs) / qs, 1e-9);
+  q = 0;
+  const kE = 0.05, kP = 2, dtr = 0.4;
+  let maxq = 0;
+  for (let n = 0; n < 4000; n++) { q = moistureSources(q, Tp, par({}), dtr).q; maxq = Math.max(maxq, q); }
+  // discrete fixed point: q = q1 - dp with q1 = q + a (qs - q), dp = b (q1 - rh qs), a = kE dtr, b = kP dtr
+  const a1 = kE * dtr, b1 = Math.min(1, kP * dtr);
+  // solve q = (1-b) q1 + b rh qs, q1 = (1-a) q + a qs  ->  q = ((1-b) a qs + b rh qs) / (1 - (1-b)(1-a))
+  const qstar = ((1 - b1) * a1 * qs + b1 * RH_CRIT * qs) / (1 - (1 - b1) * (1 - a1));
+  check('single cell with precipitation: fixed point of the discrete map', Math.abs(q - qstar) / qs, 1e-9);
+  check('single cell with precipitation: stays in [RH_crit q_sat, q_sat] (q_eq/q_sat = ' + (qstar / qs).toFixed(4) + ')',
+    Math.max(0, RH_CRIT * qs - q - 1e-12, q - qs), 0);
+  // precipitation only above RH_crit q_sat
+  let bad = 0;
+  for (const f of [0, 0.3, 0.6, 0.8999, 0.9]) if (moistureSources(f * qs, Tp, par({ k_evap: 0 }), 0.4).prec !== 0) bad++;
+  for (const f of [0.9001, 1.0, 1.5, 4]) if (!(moistureSources(f * qs, Tp, par({ k_evap: 0 }), 0.4).prec > 0)) bad++;
+  check('precipitation is zero at/below RH_crit q_sat and positive above', bad, 0);
+  // large k dt: limited form, q >= 0, never below RH_crit q_sat after precipitation, never above q_sat from evaporation
+  let worst = 0, neg = 0;
+  for (const kdt of [0.1, 1, 10, 1e3]) for (const f of [0, 0.5, 0.95, 1, 3, 20]) {
+    const r = moistureSources(f * qs, Tp, par({ k_evap: kdt, k_prec: kdt }), 1);
+    if (!(r.q >= 0)) neg++;
+    if (f <= 1) worst = Math.max(worst, r.q - qs);
+  }
+  check('limited form: q >= 0 for k dt up to 1e3; evaporation never overshoots q_sat', neg + worst, 0);
+
+  // global budget on a quiescent flow (u = v = 0): per step, change of the (area-weighted) total
+  // equals sum(E dt) - sum(P dt) exactly, and matches the continuous-time budget sum(E) - sum(P) to O(k dt).
+  const budget = (label, rows, nx, ny, stepFn, q0, sources, dt, steps) => {
+    let q = q0, maxExact = 0, maxRate = 0;
+    const tot = (f) => { let t = 0; for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) t += rows.w[j] * f[j * nx + i]; return t; };
+    for (let n = 0; n < steps; n++) {
+      const diag = {};
+      const qn = stepFn(q, diag);
+      const dTot = tot(qn) - tot(q);
+      let E = 0, P = 0, Ec = 0, Pc = 0;
+      for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+        const k = j * nx + i, w = rows.w[j], qsat = qSat(sources.q_sat, rows.T[j]), rs = sources.rateScale ?? 1;
+        E += w * diag.evap[k]; P += w * diag.precip[k] * dt * rs;
+        Ec += w * sources.k_evap * Math.max(0, qsat - q[k]) * rs;
+        Pc += w * sources.k_prec * Math.max(0, q[k] - RH_CRIT * qsat) * rs;
+      }
+      maxExact = Math.max(maxExact, Math.abs(dTot - (E - P)) / Math.max(1e-30, tot(qn)));
+      if (n % 10 === 0) maxRate = Math.max(maxRate, Math.abs(dTot / dt - (Ec - Pc)) / Math.max(1e-12, Math.abs(Ec) + Math.abs(Pc)));
+      q = qn;
+    }
+    check(`${label}: step budget sum(E dt) - sum(P dt) == d(sum q), exact (relative)`, maxExact, 1e-13);
+    check(`${label}: continuous budget sum(E) - sum(P) vs d/dt sum q (relative to |E|+|P|, O(k dt))`, maxRate, 0.06);
+    return tot(q);
+  };
+  {
+    const nx = 32, ny = 32, rows = flatRows(ny), dt = 0.05;
+    const src = { k_evap: 0.5, k_prec: 1, q_sat: 1 };
+    const q0 = Float64Array.from({ length: nx * ny }, (_, k) => 2.5 * Math.abs(Math.sin(k * 0.7311)) ** 2);
+    const z = new Float64Array(nx * ny);
+    const tot = budget('flat quiescent', rows, nx, ny, (q, diag) => flatStep(q, z, z, { nx, ny, dt, sources: src, fixer: true, diag }), q0, src, dt, 400);
+    info(`flat quiescent final total ${tot.toFixed(3)}`);
+  }
+  {
+    const rows = sphereRows(Gs), nx = 128, ny = 64, dt = 600;
+    const src = { k_evap: 0.2, k_prec: 0.4, q_sat: 1, rateScale: 1 / 3600 };
+    const q0 = Float64Array.from({ length: nx * ny }, (_, k) => 2.5 * Math.abs(Math.sin(k * 0.7311)) ** 2);
+    const z = new Float64Array(nx * ny);
+    budget('sphere quiescent', rows, nx, ny, (q, diag) => sphereStep(Gs, q, z, z, { dt, a: EARTH_A, sources: src, fixer: true, diag }), q0, src, dt, 40);
   }
 }
 

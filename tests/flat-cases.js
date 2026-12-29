@@ -8,7 +8,7 @@ export const STEPS = 200; // must be even: both ping-pong buffers end on index 0
 export const PHYSICS = {
   sigma: 0.10, H: 0.25, H2: 0.25, g_prime: 0.02, f: 0.05, beta: 0.002,
   nu4: 0.01, A_eq: 0.3, tau: 300, gain: 5, mode: 0,
-  e_evap: 0.01, k_prec: 2.0, q_sat: 0.5, // evap high + q_sat low so precip branch fires
+  k_evap: 0.05, k_prec: 2.0, q_sat: 0.5, // fast evaporation so cells reach RH_crit*q_sat and precip fires in 200 steps
 };
 
 export const CASES = [

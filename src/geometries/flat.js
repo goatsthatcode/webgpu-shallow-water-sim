@@ -4,6 +4,7 @@ import { createLaxFriedrichs } from '../schemes/lax-friedrichs.js';
 import { createRK4 }           from '../schemes/rk4.js';
 import { createSweState }      from '../swe-state.js';
 import { DT }                 from '../params.js';
+import { flatRows, rowInfoF32 } from '../tracer-physics.js';
 
 const NX = 256;
 const NY = 256;
@@ -42,7 +43,7 @@ export function createFlatGeometry(device) {
     wrapY: true,
     dt: DT,              // 0.4, non-dimensional; sim.simTime = step * dt
     supportsTracer: true,
-    tracer: { wgsl: tracerWGSL, rateScale: 1 }, // semi-Lagrangian, torus wrap; rates per unit time
+    tracer: { wgsl: tracerWGSL, rateScale: 1, rowInfo: rowInfoF32(flatRows(NY)) }, // semi-Lagrangian, torus wrap; rates per unit time; Tproxy -cos(2 pi j/ny), unit weights
     defaultGain: 5,      // display gain set on switching to this geometry
     metricBuf,
     // Scheme registry for this geometry: name -> factory(device, ctx)

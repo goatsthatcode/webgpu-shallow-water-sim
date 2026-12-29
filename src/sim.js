@@ -2,6 +2,7 @@ import { geometries }          from './geometries/index.js';
 import { createParams }       from './params.js';
 import { createTracer }       from './tracer-state.js';
 import { createRenderer }     from './render.js';
+import { GAMMA }              from './tracer-physics.js';
 
 export function createSimulation(device, canvasFormat, initialScheme, initialGeometry = 'flat') {
   // ── Mutable physics state (survives geometry switches) ───────────────────
@@ -19,9 +20,12 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   let mode      = 0;
   let layerMode = 1; // 1 = two-layer (default), 0 = single-layer
 
-  let e_evap = 0.005;
+  // Moisture (T8b): k_evap, k_prec are rates per model time unit (flat) / per model hour (sphere);
+  // q_sat is q_sat0, the saturation humidity at Tproxy = 0 (see src/tracer-physics.js).
+  let k_evap = 0.01;
   let k_prec = 2.0;
   let q_sat  = 1.0;
+  let massFixer = true; // global moisture mass fixer on the advection step
 
   // ── Per-geometry resources (rebuilt by setGeometry) ──────────────────────
   let geometry, nx, ny, swe, params, tracer, renderer, scheme, schemeName;
@@ -41,7 +45,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     ({ nx, ny } = geometry);
     swe      = geometry.createState();
     params   = createParams(device, nx, ny, geometry.dt);
-    tracer   = createTracer(device, geometry, swe, params, { e_evap, k_prec, q_sat });
+    tracer   = createTracer(device, geometry, swe, params, { k_evap, k_prec, q_sat, fixer: massFixer });
     renderer = createRenderer(device, canvasFormat, geometry, swe, tracer, params);
     swe.uploadIC(sigma);
     tracer.reset();
@@ -59,13 +63,14 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     geometry.destroy();
   }
 
-  const uploadTracerParams = () => tracer.setParams({ e_evap, k_prec, q_sat });
+  const uploadTracerParams = () => tracer.setParams({ k_evap, k_prec, q_sat, fixer: massFixer });
 
   build(initialGeometry, initialScheme);
 
   // ── Tick / render ─────────────────────────────────────────────────────────
   function tick(encoder, substeps = 1) {
-    params.set({ step, f, H, nu4, A_eq, tau, beta, gain, mode, H2, g_prime, layerMode, q_sat });
+    params.set({ step, f, H, nu4, A_eq, tau, beta, gain, mode, H2, g_prime, layerMode,
+                 q_sat: q_sat * Math.exp(GAMMA) }); // display scale = q_sat at the equator (render shaders normalise q by it)
     if (geometry.paramOverrides) params.set(geometry.paramOverrides());
     params.upload();
 
@@ -160,7 +165,8 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     setGain(v)       { gain = v; },
     setMode(v)       { mode = v; },
     setLayerMode(v)  { layerMode = v; },
-    setEEvap(v)      { e_evap = v; uploadTracerParams(); },
+    setKEvap(v)      { k_evap = v; uploadTracerParams(); },
+    setMassFixer(v)  { massFixer = !!v; uploadTracerParams(); },
     setKPrec(v)      { k_prec = v; uploadTracerParams(); },
     setQSat(v)       { q_sat  = v; uploadTracerParams(); },
     get step()       { return step; },
@@ -177,7 +183,8 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     get gain()       { return gain; },
     get mode()       { return mode; },
     get layerMode()  { return layerMode; },
-    get e_evap()     { return e_evap; },
+    get k_evap()     { return k_evap; },
+    get tracer()     { return tracer; },
     get k_prec()     { return k_prec; },
     get q_sat()      { return q_sat; },
   };

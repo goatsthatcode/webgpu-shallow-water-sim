@@ -1,10 +1,13 @@
-// GPU validation of the T8a semi-Lagrangian tracer (src/shaders/tracer.wgsl, tracer-sphere.wgsl)
-// against the float64 reference src/tracer-sl-cpu.js. Uses the production path (geometry objects,
+// GPU validation of the T8a/T8b tracer (src/shaders/tracer.wgsl, tracer-sphere.wgsl, tracer-post.wgsl)
+// against the float64 reference src/tracer-sl-cpu.js + src/tracer-physics.js. Uses the production path (geometry objects,
 // createSweState, createParams, createTracer, createSimulation). Checks:
 //   1. one step, flat: random smooth velocity (Courant up to ~1.5) + sources, GPU vs CPU;
 //   2. one step, sphere, dt = 600 s and dt = 7200 s (trajectories that cross the poles in one step);
 //   3. Williamson case 1 on the GPU (alpha = 0, pi/4, pi/2, 1728 steps) vs the CPU f64 numbers;
 //   4. flat translation on the GPU (same test as tests/tracer.test.mjs);
+//   4b. (T8b) Williamson 1 with the global mass fixer on, mass drift before/after (off: row above);
+//   4c. (T8b) quiescent moisture budget sum(E) - sum(P) = d sum(q), precipitation-rate buffer and the
+//       reduction diagnostics vs the CPU reference, q >= 0;
 //   5. sim.tick chunking independence on the sphere (30x1 vs 1x30 substeps, bit-identical);
 //   6. timing (informational) and no WebGPU validation errors.
 import { geometries } from '../src/geometries/index.js';
@@ -12,6 +15,7 @@ import { createParams } from '../src/params.js';
 import { createTracer } from '../src/tracer-state.js';
 import { createSimulation } from '../src/sim.js';
 import { flatStep, sphereGrid, sphereStep } from '../src/tracer-sl-cpu.js';
+import { flatRows, sphereRows } from '../src/tracer-physics.js';
 import { williamson1, sphereNorms, flatTranslation, flatNorms, fmtNorms, FLAT_T, EARTH_A, W1 } from './tracer-cases.js';
 import { fnv1a } from './flat-cases.js';
 
@@ -102,7 +106,7 @@ async function main() {
   hook(device);
   const info = adapter.info ?? {};
   log(`adapter: ${[info.vendor, info.architecture, info.description].filter(Boolean).join(' / ')}`);
-  const SRC = { e_evap: 0.01, k_prec: 2, q_sat: 0.5 };
+  const SRC = { k_evap: 0.01, k_prec: 2, q_sat: 0.5 };
 
   // 1. flat one step
   {
@@ -113,7 +117,7 @@ async function main() {
     let cmax = 0; for (let k = 0; k < n; k++) cmax = Math.max(cmax, (Math.abs(u[k]) + Math.abs(v[k])) * 0.4);
     R.setVel(u, v); R.setQ(q); R.run(1);
     const g = await R.q();
-    const c = flatStep(Float64Array.from(q), Float64Array.from(u), Float64Array.from(v), { nx, ny, dt: 0.4, sources: SRC });
+    const c = flatStep(Float64Array.from(q), Float64Array.from(u), Float64Array.from(v), { nx, ny, dt: 0.4, sources: SRC, fixer: true });
     const st = diffStats(g, c, 1);
     check('flat one step GPU vs CPU (max |diff|, q ~ 0.5)', st.mx < 1e-4 || (st.p999 < 1e-6 && st.big < 20),
       `max ${st.mx.toExponential(2)}, p99.9 ${st.p999.toExponential(2)}, cells > 1e-4: ${st.big}; max (|u|+|v|) dt = ${cmax.toFixed(2)}`);
@@ -123,7 +127,7 @@ async function main() {
   // 2. sphere one step (dt = 600 and dt = 7200 s), tilted solid-body rotation + smooth perturbation
   const G = sphereGrid(64, 128);
   for (const dt of [600, 7200]) {
-    const R = makeRig(device, 'sphere', { dt, sources: { e_evap: 0.01, k_prec: 2, q_sat: 0.5 } });
+    const R = makeRig(device, 'sphere', { dt, sources: { k_evap: 0.01, k_prec: 2, q_sat: 0.5 } });
     const { nx, ny } = R, n = nx * ny;
     const w = williamson1(G, Math.PI / 2);
     const pu = smoothField(nx, ny, 5), pv = smoothField(nx, ny, 9);
@@ -132,7 +136,7 @@ async function main() {
     R.setVel(u, v); R.setQ(q); R.run(1);
     const g = await R.q();
     const c = sphereStep(G, Float64Array.from(q), Float64Array.from(u), Float64Array.from(v),
-      { dt, a: EARTH_A, sources: { e_evap: 0.01, k_prec: 2, q_sat: 0.5, rateScale: 1 / 3600 } });
+      { dt, a: EARTH_A, fixer: true, sources: { k_evap: 0.01, k_prec: 2, q_sat: 0.5, rateScale: 1 / 3600 } });
     const st = diffStats(g, c, 1);
     let umax = 0; for (let k = 0; k < n; k++) umax = Math.max(umax, Math.hypot(u[k], v[k]));
     check(`sphere one step GPU vs CPU, dt = ${dt} s (max |diff|, q ~ 0.5)`, st.mx < 1e-4 || (st.p999 < 1e-6 && st.big < 20),
@@ -142,7 +146,7 @@ async function main() {
 
   // 3. Williamson 1 on the GPU
   for (const ap of [0, 0.25, 0.5]) {
-    const R = makeRig(device, 'sphere', { dt: W1.dt, sources: { e_evap: 0, k_prec: 0, q_sat: 1 } });
+    const R = makeRig(device, 'sphere', { dt: W1.dt, sources: { k_evap: 0, k_prec: 0, q_sat: 1, fixer: false } });
     const c = williamson1(G, ap * Math.PI);
     R.setVel(c.u, c.v); R.setQ(c.q);
     const t0 = performance.now();
@@ -161,7 +165,7 @@ async function main() {
 
   // 4. flat translation on the GPU (sources off)
   for (const [u0, v0, steps] of [[0.5, 0.25, 2560], [3.25, 1.625, 394]]) {
-    const R = makeRig(device, 'flat', { sources: { e_evap: 0, k_prec: 0, q_sat: 1 } });
+    const R = makeRig(device, 'flat', { sources: { k_evap: 0, k_prec: 0, q_sat: 1, fixer: false } });
     const { nx, ny } = R;
     const ic = flatTranslation(FLAT_T, u0, v0);
     R.setVel(ic.u, ic.v); R.setQ(ic.q); R.run(steps);
@@ -178,6 +182,64 @@ async function main() {
     R.destroy();
   }
 
+  // 4b. Williamson 1 with the global mass fixer on (GPU f32 vs CPU f64 numbers from tests/tracer.test.mjs)
+  const W1_FIX = { 0: { l2: 3.026e-1, max: 624.073 }, 0.25: { l2: 2.856e-1, max: 664.733 }, 0.5: { l2: 3.119e-1, max: 617.434 } };
+  for (const ap of [0, 0.25, 0.5]) {
+    const R = makeRig(device, 'sphere', { dt: W1.dt, sources: { k_evap: 0, k_prec: 0, q_sat: 1, fixer: true } });
+    const c = williamson1(G, ap * Math.PI);
+    R.setVel(c.u, c.v); R.setQ(c.q); R.run(c.steps);
+    const g = await R.q();
+    const r = sphereNorms(G, Float64Array.from(g), Float64Array.from(Float32Array.from(c.q)));
+    const ref = W1_FIX[ap];
+    log(`INFO W1 alpha=${ap}pi GPU f32 + mass fixer: ${fmtNorms(r)}  (fixer off: mass drift ${W1_CPU[ap].mass.toExponential(2)})`);
+    check(`W1 alpha=${ap}pi + fixer: |mass drift| < 1e-3, q >= 0, max <= 1000`, Math.abs(r.mass) < 1e-3 && r.min >= 0 && r.max <= 1000);
+    check(`W1 alpha=${ap}pi + fixer: GPU matches CPU f64 (|dl2| < 2e-3, |dmax| < 1 m)`, Math.abs(r.l2 - ref.l2) < 2e-3 && Math.abs(r.max - ref.max) < 1);
+    R.destroy();
+  }
+
+  // 4c. T8b physics on the GPU: quiescent flow (u = v = 0), several steps, both geometries.
+  //     CPU f64 reference steps from the same f32 initial q; compares q, the precipitation-rate buffer,
+  //     the reduction diagnostics, the budget sum(E dt) - sum(P dt) == d sum(q), and q >= 0.
+  for (const geo of ['flat', 'sphere']) {
+    const sphere = geo === 'sphere';
+    const dt = sphere ? 600 : 0.4;
+    const src = { k_evap: sphere ? 0.2 : 0.5, k_prec: sphere ? 1 : 1.5, q_sat: 1 };
+    const R = makeRig(device, geo, { dt, sources: { ...src, fixer: true } });
+    const { nx, ny } = R, n = nx * ny;
+    const rows = sphere ? sphereRows(G) : flatRows(ny);
+    const q0 = Float32Array.from({ length: n }, (_, k) => 2.5 * Math.abs(Math.sin(k * 0.7311)) ** 2);
+    const zero = new Float32Array(n);
+    R.setVel(zero, zero); R.setQ(q0);
+    const cpuSrc = sphere ? { ...src, rateScale: 1 / 3600 } : src;
+    let qc = Float64Array.from(q0), maxDq = 0, maxDp = 0, maxBudget = 0, minQ = Infinity;
+    const wsum = (f) => { let t = 0; for (let k = 0; k < n; k++) t += rows.w[Math.floor(k / nx)] * f[k]; return t; };
+    let prevTot = wsum(q0);
+    for (let step = 0; step < 30; step++) {
+      R.run(1);
+      const diag = {};
+      qc = sphere ? sphereStep(G, qc, new Float64Array(n), new Float64Array(n), { dt, a: EARTH_A, sources: cpuSrc, fixer: true, diag })
+                  : flatStep(qc, new Float64Array(n), new Float64Array(n), { nx, ny, dt, sources: cpuSrc, fixer: true, diag });
+      const g = await R.q();
+      const p = await readback(device, R.tracer.precip, n * 4);
+      const dg = await readback(device, R.tracer.diag, 16);
+      for (let k = 0; k < n; k++) { maxDq = Math.max(maxDq, Math.abs(g[k] - qc[k])); maxDp = Math.max(maxDp, Math.abs(p[k] - diag.precip[k])); minQ = Math.min(minQ, g[k]); }
+      let E = 0, P = 0;
+      for (let k = 0; k < n; k++) { const w = rows.w[Math.floor(k / nx)]; E += w * diag.evap[k]; P += w * p[k] * dt * (sphere ? 1 / 3600 : 1); }
+      const tot = wsum(g);
+      maxBudget = Math.max(maxBudget, Math.abs((tot - prevTot) - (E - P)) / tot);
+      prevTot = tot;
+      if (step === 29) {
+        check(`${geo} quiescent: GPU reduction diag [pre, post, scale] matches CPU (rel 1e-5)`,
+          Math.abs(dg[0] - diag.pre) / diag.pre < 1e-5 && Math.abs(dg[1] - diag.post) / diag.post < 1e-5 && Math.abs(dg[2] - 1) < 1e-5,
+          `GPU ${[...dg].slice(0, 3).map((x) => x.toPrecision(7))} CPU ${[diag.pre, diag.post, diag.scale].map((x) => x.toPrecision(7))}`);
+      }
+    }
+    check(`${geo} quiescent: q and precipitation-rate buffer match CPU f64 over 30 steps (max |dq| < 1e-5, |dP| < 1e-4)`, maxDq < 1e-5 && maxDp < 1e-4, `max |dq| ${maxDq.toExponential(2)}, |dP| ${maxDp.toExponential(2)}`);
+    check(`${geo} quiescent: q >= 0`, minQ >= 0, `min q ${minQ}`);
+    check(`${geo} quiescent: budget sum(E dt) - sum(P dt) == d sum(q) (GPU f32, rel 2e-5 of total)`, maxBudget < 2e-5, `max ${maxBudget.toExponential(2)}`);
+    R.destroy();
+  }
+
   // 5. chunking independence on the sphere (moisture on), WS5
   {
     const runSim = async (chunk) => {
@@ -186,7 +248,7 @@ async function main() {
       device.createBuffer = (d) => { const b = orig(d); if (d.label) captured[d.label] = b; return b; };
       const sim = createSimulation(device, 'bgra8unorm', undefined, 'sphere');
       device.createBuffer = orig;
-      sim.setEEvap(0.01); sim.setKPrec(2); sim.setQSat(0.3);
+      sim.setKEvap(0.01); sim.setKPrec(2); sim.setQSat(0.3);
       sim.setTestCase('ws5');
       for (let s = 0; s < 120; s += chunk) { const e = device.createCommandEncoder(); sim.tick(e, chunk); device.queue.submit([e.finish()]); }
       await device.queue.onSubmittedWorkDone();

@@ -23,7 +23,9 @@
 //      row bounds the limiter: the Williamson-1 alpha = 0 mass drift was +1.5% on the CPU and -5.8% on
 //      the GPU before the fix. (Bounding by the edge's own two values instead is deterministic too but
 //      clips more: alpha = 0 l2 0.352, mass -7.5%, vs 0.297 / +1.5% with the union rule.)
-//   4. Source terms (T8a = the pre-T8 formulas, applied after advection), see flatSources/sphereSources.
+//   4. (T8b) Global mass fixer on the advection step, then the moisture sources (q_sat(T) relaxation
+//      evaporation, RH_crit precipitation): src/tracer-physics.js finishStep(), mirrored by
+//      src/shaders/tracer-post.wgsl.
 // Not conservative: total mass drifts slightly (reported by the tests).
 //
 // Sphere grid conventions (same as the spectral scheme): nlat Gaussian rows, j = 0 southernmost,
@@ -32,6 +34,7 @@
 // shifted by pi (nlon/2 columns); likewise row nlat + 1 <- row nlat - 2 and, in the south,
 // row -1 <- row 0 (latitude -pi - phi), row -2 <- row 1. Extended rows r = -2 .. nlat + 1.
 import { gaussLegendre } from './spectral/legendre-cpu.js';
+import { finishStep, flatRows, sphereRows } from './tracer-physics.js';
 
 const TAU = 2 * Math.PI;
 const mod = (a, n) => ((a % n) + n) % n;
@@ -116,23 +119,16 @@ export function cubicFlat(q, nx, ny, x, y) {
   return { val: Math.min(Math.max(raw, lo), hi), raw, lo, hi };
 }
 
-// Pre-T8 flat source terms (unchanged formulas): evaporation e_evap*max(0, -cos(2 pi j/ny)) in the
-// equatorial half of the domain, Newtonian precipitation k_prec*max(0, q - q_sat), explicit, q >= 0.
-export function flatSources(qa, j, ny, dt, { e_evap, k_prec, q_sat }) {
-  const evap = e_evap * Math.max(0, -Math.cos(TAU * j / ny));
-  const prec = k_prec * Math.max(0, qa - q_sat);
-  return Math.max(0, qa + dt * (evap - prec));
-}
-
-// One flat step. sources: { e_evap, k_prec, q_sat } or null (pure advection).
-export function flatStep(q, u, v, { nx, ny, dt, sources = null }) {
-  const out = new Float64Array(nx * ny);
+// One flat step: advection, optional global mass fixer, then the T8b moisture sources
+// (src/tracer-physics.js). sources: { k_evap, k_prec, q_sat } or null (pure advection); fixer: rescale
+// to the pre-advection total (plain sum on the torus); diag: optional object filled by finishStep.
+export function flatStep(q, u, v, { nx, ny, dt, sources = null, fixer = false, diag = null }) {
+  const adv = new Float64Array(nx * ny);
   for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
     const [xd, yd] = flatDeparture(u, v, nx, ny, dt, i, j);
-    const qa = cubicFlat(q, nx, ny, xd, yd).val;
-    out[j * nx + i] = sources ? flatSources(qa, j, ny, dt, sources) : qa;
+    adv[j * nx + i] = cubicFlat(q, nx, ny, xd, yd).val;
   }
-  return out;
+  return finishStep(flatRows(ny), nx, ny, q, adv, { sources, fixer, dt, diag });
 }
 
 // ───────────────────────────────────────────────────────────────── sphere (Gaussian grid)
@@ -245,26 +241,16 @@ export function cubicSphere(G, q, lam, phi) {
   return { val: Math.min(Math.max(raw, lo), hi), raw, lo, hi };
 }
 
-// T8a sphere source terms: the flat formulas on the Gaussian rows. The flat profile
-// max(0, -cos(2 pi j/ny)) with "latitude" pi j/ny - pi/2 equals max(0, cos(2 phi)), i.e. an
-// evaporation belt |phi| < 45 deg peaking at the equator. Rates are per rate unit; rateScale converts
-// to per second (sphere: 1/3600, i.e. the slider values are per model hour).
-export function sphereSources(qa, phi, dt, { e_evap, k_prec, q_sat, rateScale }) {
-  const evap = e_evap * rateScale * Math.max(0, Math.cos(2 * phi));
-  const prec = k_prec * rateScale * Math.max(0, qa - q_sat);
-  return Math.max(0, qa + dt * (evap - prec));
-}
-
 // One sphere step. u, v in m/s (nlat*nlon, row-major, j = 0 south), dt in s, a in m.
-export function sphereStep(G, q, u, v, { dt, a, sources = null }) {
+// sources: { k_evap, k_prec, q_sat, rateScale } or null; fixer: area-weighted (Gaussian weights).
+export function sphereStep(G, q, u, v, { dt, a, sources = null, fixer = false, diag = null }) {
   const { nlat, nlon } = G;
-  const out = new Float64Array(nlat * nlon);
+  const adv = new Float64Array(nlat * nlon);
   for (let j = 0; j < nlat; j++) for (let i = 0; i < nlon; i++) {
     const d = sphereDeparture(G, u, v, dt, a, i, j);
-    const qa = cubicSphere(G, q, d.lam, d.phi).val;
-    out[j * nlon + i] = sources ? sphereSources(qa, G.phi[j], dt, sources) : qa;
+    adv[j * nlon + i] = cubicSphere(G, q, d.lam, d.phi).val;
   }
-  return out;
+  return finishStep(sphereRows(G), nlon, nlat, q, adv, { sources, fixer, dt, diag });
 }
 
 // Area integral over the sphere (unit sphere / 4 pi): Gaussian weights sum to 1 over latitude.
