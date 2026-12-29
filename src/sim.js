@@ -49,9 +49,15 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     renderer = createRenderer(device, canvasFormat, geometry, swe, tracer, params);
     swe.uploadIC(sigma);
     tracer.reset();
-    if (geometry.defaultGain != null) gain = geometry.defaultGain; // display default per geometry
+    gain = defaultGainFor(mode); // display default per geometry (and display mode)
     schemeName = wantedScheme && geometry.schemes[wantedScheme] ? wantedScheme : geometry.defaultScheme;
     scheme = makeScheme(schemeName);
+  }
+
+  // Default display gain for a display mode: geometry.defaultGainFor(mode) if it has one (per mode, and on
+  // the sphere per test case), else geometry.defaultGain, else the current gain.
+  function defaultGainFor(m) {
+    return geometry.defaultGainFor?.(m) ?? geometry.defaultGain ?? gain;
   }
 
   function teardown() {
@@ -68,11 +74,15 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   build(initialGeometry, initialScheme);
 
   // ── Tick / render ─────────────────────────────────────────────────────────
-  function tick(encoder, substeps = 1) {
+  function stageParams() {
     params.set({ step, f, H, nu4, A_eq, tau, beta, gain, mode, H2, g_prime, layerMode,
                  q_sat: q_sat * Math.exp(GAMMA) }); // display scale = q_sat at the equator (render shaders normalise q by it)
     if (geometry.paramOverrides) params.set(geometry.paramOverrides());
     params.upload();
+  }
+
+  function tick(encoder, substeps = 1) {
+    stageParams();
 
     // Geometries without a tracer: one scheme call for all substeps.
     if (geometry.supportsTracer === false) {
@@ -97,6 +107,13 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     step += substeps;
   }
 
+  // Render one frame without stepping (paused redraw): stage + upload the display params first, since
+  // tick() normally does that. `step` is not advanced.
+  function redraw(encoder, view) {
+    stageParams();
+    render(encoder, view);
+  }
+
   function render(encoder, view) {
     renderer.draw(encoder, view, scheme.readBuf);
   }
@@ -112,7 +129,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   function setTestCase(id) {
     if (!geometry.setTestCase) throw new Error(`geometry '${geometry.id}' has no test cases`);
     geometry.setTestCase(id);
-    if (geometry.defaultGain != null) gain = geometry.defaultGain; // may depend on the case
+    gain = defaultGainFor(mode); // may depend on the case
     reset();
   }
 
@@ -147,7 +164,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   }
 
   return {
-    tick, render, reset, setScheme, setGeometry, setTestCase, setGeometryParam,
+    tick, render, redraw, reset, setScheme, setGeometry, setTestCase, setGeometryParam,
     get nx() { return nx; },
     get ny() { return ny; },
     get geometry() { return geometry; },
@@ -164,6 +181,9 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     setBeta(v)       { beta = v; },
     setGain(v)       { gain = v; },
     setMode(v)       { mode = v; },
+    // UI entry point: switches the display mode and applies the geometry's default gain for it
+    // (geometry.defaultGainFor(mode)); setMode leaves the gain alone.
+    setDisplayMode(v) { mode = v; gain = defaultGainFor(v); },
     setLayerMode(v)  { layerMode = v; },
     setKEvap(v)      { k_evap = v; uploadTracerParams(); },
     setMassFixer(v)  { massFixer = !!v; uploadTracerParams(); },

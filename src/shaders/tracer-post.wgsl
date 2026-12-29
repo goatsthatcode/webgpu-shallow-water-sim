@@ -9,6 +9,7 @@
 //                              the scaling itself), then evaporation toward q_sat and precipitation above
 //                              RH_crit * q_sat in the limited form of src/tracer-physics.js. Writes the
 //                              precipitation rate (q per slider time unit: dP / (dt rate_scale)) to `precip`.
+// `accum` (T8c) adds dP every tick: accumulated precipitation in q units, for the display only.
 // q_sat(x) = q_sat0 exp(gamma Tproxy(row)); Tproxy per row is geometry-specific: rowinfo[j].y.
 
 struct TracerParams {
@@ -29,6 +30,7 @@ struct TracerParams {
 @group(0) @binding(4) var<storage, read_write> precip:  array<f32>;
 @group(0) @binding(5) var<storage, read_write> diag:    array<f32>;
 @group(0) @binding(6) var<storage, read>       rowinfo: array<vec2f>;
+@group(0) @binding(7) var<storage, read_write> accum:   array<f32>;  // running total of precipitated q (display only)
 
 const RED: u32 = 256u;
 var<workgroup> wa: array<f32, 256>;
@@ -72,4 +74,5 @@ fn cs_apply(@builtin(global_invocation_id) gid: vec3u) {
   let dp  = min(1.0, tparams.k_prec * dtr) * max(0.0, q1 - tparams.rh_crit * qs);
   q_post[k] = max(0.0, q1 - dp);
   precip[k] = dp / dtr;
+  accum[k] += dp;
 }

@@ -6,6 +6,27 @@ import { createSweState }      from '../swe-state.js';
 import { DT }                 from '../params.js';
 import { flatRows, rowInfoF32 } from '../tracer-physics.js';
 
+const DISPLAY_GAIN = { 6: 5, 7: 8, 8: 5 }; // 7: flat rain is weaker than the sphere's (max ~0.4 vs ~1.2 P_REF at k_evap 0.01), see render.wgsl
+
+// Flat presets (see main.js applyPreset). 'default' restores exactly the page's initial state.
+const PRESETS = [
+  { id: 'default', label: 'default',
+    values: { 'f-slider': 0, 'beta-slider': 0, 'Aeq-slider': 0.3, 'tau-slider': 300, 'H-slider': 0.25, 'H2-slider': 0.25,
+              'gp-slider': 0.02, 'nu4-slider': 0.01, 'evap-slider': 0.01, 'prec-slider': 2, 'qsat-slider': 1,
+              'sigma-slider': 0.1, 'speed-slider': 2 },
+    scheme: 'lax-friedrichs', layers: 2, display: 0 },
+  // The flat model is LINEAR (no self-advection), so its flow never stirs by itself: this preset starts from
+  // a wide (sigma 0.2), geostrophically adjusted height bump (small H: deformation radius ~ 9 cells, bump
+  // ~ 50) that stays put for a long time (tau 1500, f-plane + a little beta), so its rotating flow winds
+  // the equatorial moisture band into filaments and spirals, while slow evaporation (k_evap 0.003) keeps the
+  // band from re-equilibrating. Found by trial in headless Chrome (docs/SPEC-T8-tracers.md, T8c notes).
+  { id: 'moisture-demo', label: 'moisture demo (jets + eddies)',
+    values: { 'f-slider': 0.03, 'beta-slider': 0.002, 'Aeq-slider': 0.3, 'tau-slider': 1500, 'H-slider': 0.08, 'H2-slider': 0.08,
+              'gp-slider': 0.02, 'nu4-slider': 0.01, 'evap-slider': 0.003, 'prec-slider': 2, 'qsat-slider': 1,
+              'sigma-slider': 0.2, 'speed-slider': 10 },
+    scheme: 'rk4', layers: 2, display: 6 },
+];
+
 const NX = 256;
 const NY = 256;
 
@@ -45,6 +66,16 @@ export function createFlatGeometry(device) {
     supportsTracer: true,
     tracer: { wgsl: tracerWGSL, rateScale: 1, rowInfo: rowInfoF32(flatRows(NY)) }, // semi-Lagrangian, torus wrap; rates per unit time; Tproxy -cos(2 pi j/ny), unit weights
     defaultGain: 5,      // display gain set on switching to this geometry
+    // Default gain per display mode, applied by sim when the mode changes (setDisplayMode) and on
+    // geometry switch. SWE views keep gain 5 (unchanged); moisture views (6 tracer q, 7 precip rate,
+    // 8 accumulated precip) share the sphere's normalisation (render*.wgsl: gain 5 = full colour range
+    // for q in 0..q_sat_eq, P_REF / ACC_REF) so the default is readable without touching gain.
+    defaultGainFor(mode) { return DISPLAY_GAIN[mode] ?? 5; },
+    moistureUnit: 'per time unit', // shown in the k_evap / k_prec labels (rateScale 1)
+    // Presets: parameter sets applied by main.js (slider ids -> values, dispatched as slider input events,
+    // so every listener runs), then scheme / layer count / display mode, then a reset. The first entry
+    // is the page's initial state ('default' restores it); presets may be empty or absent.
+    presets: PRESETS,
     metricBuf,
     // Scheme registry for this geometry: name -> factory(device, ctx)
     schemes: {

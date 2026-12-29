@@ -17,6 +17,8 @@ export function createRenderer(device, canvasFormat, geometry, swe, tracer, para
       { binding: 0, resource: { buffer: params.buf } },
       { binding: 1, resource: { buffer: swe.bufs[s] } },
       { binding: 2, resource: { buffer: tracer.bufs[t] } },
+      { binding: 3, resource: { buffer: tracer.precip } },
+      { binding: 4, resource: { buffer: tracer.accum } },
     ],
   })));
 

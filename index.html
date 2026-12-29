@@ -61,6 +61,11 @@
       <select id="case-select"></select>
     </label>
     <span class="dim" id="case-sep" style="display:none">|</span>
+    <label id="preset-label" style="display:none" title="Parameter presets for this geometry. Applying one sets the sliders, scheme, layers and display, then resets the run.">
+      preset
+      <select id="preset-select"></select>
+    </label>
+    <span class="dim" id="preset-sep" style="display:none">|</span>
     <label>
       scheme
       <select id="scheme-select">
@@ -86,14 +91,14 @@
     <span class="dim">|</span>
     <label id="h1-label-el" title="Mean depth of upper layer. Barotropic wave speed c=√(g·(H₁+H₂)).">
       <span id="h1-name">H₁</span> <span class="hint" id="h1-hint">(upper depth)</span>
-      <input type="range" id="H-slider" min="0.02" max="1.0" step="0.02" value="0.25" style="width:110px">
+      <input type="range" id="H-slider" min="0.02" max="1.0" step="0.01" value="0.25" style="width:110px">
       <span class="val" id="H-val">0.25</span>
       <span class="dim" id="c1-display" style="display:none">c=<span id="c1-val">0.50</span></span>
     </label>
     <span class="dim" id="h2-sep">|</span>
     <label id="h2-label" title="Mean depth of lower layer.">
       H₂ <span class="hint">(lower depth)</span>
-      <input type="range" id="H2-slider" min="0.02" max="1.0" step="0.02" value="0.25" style="width:110px">
+      <input type="range" id="H2-slider" min="0.02" max="1.0" step="0.01" value="0.25" style="width:110px">
       <span class="val" id="H2-val">0.25</span>
       <span class="dim">c<sub>bt</sub>=<span id="cbt-val">0.71</span></span>
     </label>
@@ -124,10 +129,12 @@
         <option value="4">barotropic vorticity</option>
         <option value="5">baroclinic vorticity (ζ₁−ζ₂)</option>
         <option value="6">tracer q (moisture)</option>
+        <option value="7">precipitation rate</option>
+        <option value="8">accumulated precipitation</option>
       </select>
     </label>
     <span class="dim">|</span>
-    <label title="Colormap gain. Boost to see low-amplitude features like Rossby waves.">
+    <label title="Colormap gain. Boost to see low-amplitude features like Rossby waves. Resets to a readable default when the display mode changes.">
       gain
       <input type="range" id="gain-slider" min="1" max="40" step="1" value="5" style="width:110px">
       <span class="val" id="gain-val">5</span>
@@ -170,24 +177,24 @@
 
   <!-- Row 5: tracer / moisture -->
   <div class="controls-row">
-    <span id="moisture-label">moisture</span>
+    <span id="moisture-label" title="Moisture tracer controls: evaporation, saturation and precipitation (view them with the display modes tracer q, precipitation rate, accumulated precipitation).">moisture</span>
     <span class="dim">|</span>
-    <label title="Bulk evaporation rate k_evap: E = k_evap (q_sat - q), moisture relaxes toward saturation. Per model time unit (flat) / per model hour (sphere).">
-      k<sub>evap</sub> <span class="hint">(evap rate)</span>
+    <label id="evap-label" title="Evaporation rate: moisture relaxes toward saturation, E = k_evap (q_sat - q). Raise it to moisten the air faster.">
+      k<sub>evap</sub> <span class="hint" id="evap-hint">(evaporation)</span>
       <input type="range" id="evap-slider" min="0" max="0.05" step="0.001" value="0.01" style="width:90px">
       <span class="val" id="evap-val">0.010</span>
     </label>
     <span class="dim">|</span>
-    <label title="Saturation humidity scale q_sat0: q_sat = q_sat0 exp(T), T = +1 at the equator, -1 at the poles (about 7x range). Moisture above 0.9 q_sat precipitates.">
-      q<sub>sat</sub>
+    <label title="Saturation humidity scale q_sat: q_sat(T) = q_sat * exp(T), about 7x larger at the equator than at the poles. Warm air holds more moisture, and moisture above 0.9 q_sat rains out.">
+      q<sub>sat</sub> <span class="hint">(saturation)</span>
       <input type="range" id="qsat-slider" min="0.1" max="2.0" step="0.1" value="1.0" style="width:90px">
       <span class="val" id="qsat-val">1.0</span>
     </label>
     <span class="dim">|</span>
-    <label title="Precipitation rate coefficient k_prec: P = k_prec max(0, q - 0.9 q_sat). Higher = faster rain-out.">
-      k<sub>prec</sub> <span class="hint">(prec rate)</span>
+    <label id="prec-label" title="Precipitation rate: moisture above 0.9 q_sat is removed at P = k_prec (q - 0.9 q_sat). Higher means faster rain-out.">
+      k<sub>prec</sub> <span class="hint" id="prec-hint">(precipitation)</span>
       <input type="range" id="prec-slider" min="0" max="5" step="0.1" value="2.0" style="width:90px">
-      <span class="val" id="prec-val">1.0</span>
+      <span class="val" id="prec-val">2.0</span>
     </label>
   </div>
 

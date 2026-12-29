@@ -35,6 +35,7 @@ const DEFAULT_GAIN = { bump: 25, ws2: 5, 'ws2-tilt': 5, ws5: 5 };
 //   sliders             { id: {min,max,step,value,name,hint,title,fmt,set(v)} } re-purposes existing
 //                       sliders (H -> mean depth) and drives geometry-only ones (omega-slider);
 //                       sim.setGeometryParam(id, v) calls set(v) then scheme.refreshCoriolis?.()
+//   defaultGainFor(mode) / moistureUnit / presets   per-mode default gain, rate unit text, preset list (see flat.js)
 //   displayModes        [{value, text}] display options valid here (render-sphere.wgsl modes)
 //   testCases/testCase/setTestCase(id)   IC selector (sim.setTestCase resets)
 //   paramOverrides()    extra Params values written every tick (h_ref = area-mean h of the IC, m)
@@ -76,6 +77,11 @@ export function createSphereGeometry(device) {
     supportsTracer: true,
     tracer: { wgsl: tracerSphereWGSL, rateScale: 1 / TRACER_RATE_UNIT, radius: a, table: tracerGrid.rowTable, rowInfo: rowInfoF32(sphereRows(tracerGrid)) }, // Tproxy cos(2 phi), Gaussian weights
     get defaultGain() { return DEFAULT_GAIN[testCase] ?? 5; },
+    // Per display mode: SWE views follow the test case, moisture views (6 q, 7 precip rate, 8 accumulated
+    // precip) use the shared normalisation (gain 5 = full range, see render-sphere.wgsl).
+    defaultGainFor(mode) { return mode >= 6 ? 5 : (DEFAULT_GAIN[testCase] ?? 5); },
+    moistureUnit: 'per model hour', // k_evap / k_prec labels (rateScale 1/3600)
+    presets: [], // none yet (WS5 with moisture is already lively); same schema as flat.js PRESETS
     metricBuf,
     schemes: {
       'spectral-swe': (d, ctx) => createSpectralSWE(d, { ...ctx, T, dt: DT }),
@@ -120,6 +126,8 @@ export function createSphereGeometry(device) {
       { value: '1', text: 'vorticity ζ' },
       { value: '2', text: 'raw h' },
       { value: '6', text: 'tracer q (moisture)' },
+      { value: '7', text: 'precipitation rate' },
+      { value: '8', text: 'accumulated precipitation' },
     ],
     testCases: TEST_CASES,
     get testCase() { return testCase; },

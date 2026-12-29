@@ -50,6 +50,15 @@ const qsatVal    = document.getElementById('qsat-val');
 const precSlider = document.getElementById('prec-slider');
 const precVal    = document.getElementById('prec-val');
 
+const presetSelect = document.getElementById('preset-select');
+const presetLabel  = document.getElementById('preset-label');
+const presetSep    = document.getElementById('preset-sep');
+const evapLabel = document.getElementById('evap-label');
+const precLabel = document.getElementById('prec-label');
+const evapHint  = document.getElementById('evap-hint');
+const precHint  = document.getElementById('prec-hint');
+const baseTitles = { evap: evapLabel.title, prec: precLabel.title };
+
 const layer1Btn  = document.getElementById('layer1-btn');
 const layer2Btn  = document.getElementById('layer2-btn');
 const h2Sep      = document.getElementById('h2-sep');
@@ -63,6 +72,7 @@ const h1LabelEl  = document.getElementById('h1-label-el');
 let paused     = false;
 let substeps   = parseInt(speedSlider.value);
 let isTwoLayer = true;
+let dirty      = true; // paused: a control changed, redraw one frame (see loop)
 
 // ── Display option sets ────────────────────────────────────────────────────
 const singleLayerOpts = [
@@ -70,6 +80,8 @@ const singleLayerOpts = [
   { value: '1', text: 'vorticity' },
   { value: '2', text: 'raw h' },
   { value: '6', text: 'tracer q (moisture)' },
+  { value: '7', text: 'precipitation rate' },
+  { value: '8', text: 'accumulated precipitation' },
 ];
 const dualLayerOpts = [
   { value: '0', text: 'h₁ anomaly (h₁ − h_eq)' },
@@ -79,6 +91,8 @@ const dualLayerOpts = [
   { value: '4', text: 'barotropic vorticity' },
   { value: '5', text: 'baroclinic vorticity (ζ₁−ζ₂)' },
   { value: '6', text: 'tracer q (moisture)' },
+  { value: '7', text: 'precipitation rate' },
+  { value: '8', text: 'accumulated precipitation' },
 ];
 
 function rebuildDisplayOptions(opts) {
@@ -142,9 +156,10 @@ function setLayerUI(twoLayer, sim) {
     h1LabelEl.title = 'Mean layer depth. Wave speed c=√H.';
     const curMode = parseInt(displaySelect.value);
     rebuildDisplayOptions(singleLayerOpts);
-    if (curMode >= 3) {
+    if (curMode >= 3 && curMode <= 5) { // two-layer-only views; the moisture modes (6-8) stay
       displaySelect.value = '0';
-      sim.setMode(0);
+      sim.setDisplayMode(0);
+      syncGain(sim);
     }
     layer1Btn.classList.add('layer-active');
     layer2Btn.classList.remove('layer-active');
@@ -230,7 +245,31 @@ function applyHLabels(sim) {
 function refreshDisplayOptions(sim) {
   rebuildDisplayOptions(sim.geometry.displayModes ?? (isTwoLayer ? dualLayerOpts : singleLayerOpts));
   const m = parseInt(displaySelect.value);
-  if (m !== sim.mode) sim.setMode(m); // previous mode may not exist here
+  if (m !== sim.mode) sim.setDisplayMode(m); // previous mode may not exist here (also resets the gain default)
+}
+
+// Preset hook: geometry.presets = [{ id, label, values: { <slider id>: value }, scheme?, layers?: 1|2,
+// display?: mode }]. Applied through the controls themselves (events), so every listener runs; then reset.
+function populatePresets(g) {
+  const list = g.presets ?? [];
+  while (presetSelect.options.length) presetSelect.remove(0);
+  for (const p of list) presetSelect.add(new Option(p.label, p.id));
+  presetLabel.style.display = presetSep.style.display = list.length ? '' : 'none';
+}
+
+function fire(el, type) { el.dispatchEvent(new Event(type, { bubbles: true })); }
+
+function applyPreset(sim, id) {
+  const p = sim.geometry.presets?.find(x => x.id === id);
+  if (!p) return;
+  if (p.layers !== undefined && (p.layers === 2) !== isTwoLayer) (p.layers === 2 ? layer2Btn : layer1Btn).click();
+  if (p.scheme && sim.geometry.schemes[p.scheme]) { schemeSelect.value = p.scheme; fire(schemeSelect, 'change'); }
+  for (const [sid, v] of Object.entries(p.values ?? {})) {
+    const el = document.getElementById(sid);
+    if (el) { el.value = v; fire(el, 'input'); }
+  }
+  if (p.display !== undefined) { displaySelect.value = String(p.display); fire(displaySelect, 'change'); }
+  sim.reset();
 }
 
 // The gain is reset to geometry.defaultGain by sim on geometry switch / test-case change.
@@ -256,6 +295,12 @@ function applyGeometryUI(sim) {
     for (const c of g.testCases) caseSelect.add(new Option(c.label, c.id));
     caseSelect.value = g.testCase;
   }
+  populatePresets(g);
+  const unit = g.moistureUnit ?? '';
+  evapHint.textContent = `(evaporation, ${unit})`;
+  precHint.textContent = `(precipitation, ${unit})`;
+  evapLabel.title = `${baseTitles.evap} Units: ${unit}.`;
+  precLabel.title = `${baseTitles.prec} Units: ${unit}.`;
   refreshDisplayOptions(sim);
   syncGain(sim);
   applyHLabels(sim);
@@ -405,8 +450,11 @@ async function main() {
   });
 
   displaySelect.addEventListener('change', () => {
-    sim.setMode(parseInt(displaySelect.value));
+    sim.setDisplayMode(parseInt(displaySelect.value)); // also applies the geometry's default gain for the mode
+    syncGain(sim);
   });
+
+  presetSelect.addEventListener('change', () => applyPreset(sim, presetSelect.value));
 
   resetBtn.addEventListener('click', () => sim.reset());
 
@@ -453,8 +501,18 @@ async function main() {
     setLayerUI(true, sim);
   });
 
+  // Any control interaction while paused redraws one frame (the display params are re-uploaded by
+  // sim.redraw). Registered on the document so it runs after the specific listeners above.
+  for (const type of ['input', 'change', 'click']) document.addEventListener(type, () => { dirty = true; });
+
   // ── Render loop ──────────────────────────────────────────────────────────
   function loop() {
+    if (paused && dirty) {
+      const encoder = device.createCommandEncoder({ label: 'redraw' });
+      sim.redraw(encoder, context.getCurrentTexture().createView());
+      device.queue.submit([encoder.finish()]);
+    }
+    dirty = false;
     if (!paused) {
       const encoder = device.createCommandEncoder({ label: 'frame' });
       sim.tick(encoder, substeps);

@@ -12,9 +12,13 @@
 //   2 — raw h:      h             / H_RAW      · gain/5    (no reference subtracted)
 //   6 — tracer q:   2·(q / q_sat)·gain/5 − 1                (q = 0 dry -> −1 indigo; at the default
 //                   gain 5, q = q_sat/2 -> 0 and q >= q_sat -> +1 seafoam; a higher gain stretches
-//                   the low-moisture range: at gain 25, q = q_sat/5 already saturates). Unlike the
-//                   flat renderer (which centres on q_sat/2 and multiplies the offset by gain), the
-//                   dry end stays at −1 for every gain, so dry air always reads as dry.
+//                   the low-moisture range: at gain 25, q = q_sat/5 already saturates). The dry end
+//                   stays at −1 for every gain, so dry air always reads as dry (flat uses the same map).
+//   7 — precipitation rate:  P / (q_sat · P_REF) · gain/5   (0 = dry -> ocean blue, bright where it rains;
+//                   P = Tracer.precip, q per model hour)
+//   8 — accumulated precip:  A / (q_sat · ACC_REF) · gain/5  (A = precipitated q since reset)
+// q_sat = Params.q_sat = equatorial saturation humidity (sim.js). Modes 6-8 share constants and gain
+// semantics with render.wgsl (flat).
 // The colormap saturates at |value| = 1. Scales are FIXED physical constants (not per case) and
 // gain is normalised to GAIN_REF = 5 (geometry.defaultGain is 5 for WS2/WS5 and 25 for the bump,
 // whose anomaly decays to tens of metres), so gain 5 shows a colour range of
@@ -35,12 +39,16 @@
 @group(0) @binding(0) var<uniform>        params: Params;
 @group(0) @binding(1) var<storage, read>  field:  array<f32>;
 @group(0) @binding(2) var<storage, read>  tracer: array<f32>;
+@group(0) @binding(3) var<storage, read>  precip: array<f32>;
+@group(0) @binding(4) var<storage, read>  accum:  array<f32>;
 
 const PI: f32 = 3.14159265358979;
 const H_SCALE: f32    = 700.0;   // m: colour saturation of the h anomaly at gain 5
 const ZETA_SCALE: f32 = 3.0e-5;  // 1/s: colour saturation of vorticity at gain 5 (WS2/WS5 |zeta| ~ 1e-5)
 const H_RAW: f32      = 6000.0;  // m: raw h of this value maps to colour 1 at gain 5
 const GAIN_REF: f32   = 5.0;     // UI default gain
+const P_REF: f32      = 0.006;   // keep in sync with render.wgsl
+const ACC_REF: f32    = 2.0;
 
 struct VertOut {
   @builtin(position) pos: vec4f,
@@ -98,6 +106,10 @@ fn fs(in: VertOut) -> @location(0) vec4f {
     val = field[k] / H_RAW * g;
   } else if params.mode == 6u {
     val = 2.0 * tracer[k] / max(params.q_sat, 0.001) * g - 1.0;
+  } else if params.mode == 7u {
+    val = max(precip[k], 0.0) / (P_REF * max(params.q_sat, 0.001)) * g;
+  } else if params.mode == 8u {
+    val = accum[k] / (ACC_REF * max(params.q_sat, 0.001)) * g;
   } else {
     val = (field[k] - params.h_ref) / H_SCALE * g;
   }

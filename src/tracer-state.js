@@ -25,11 +25,13 @@ const WG_SIZE = 8; // matches @workgroup_size(8, 8) in tracer.wgsl / tracer-sphe
 //   reduce  (tracer-post.wgsl)     area-weighted totals of q^n and q*, diag = [pre, post, scale, 0]
 //   apply   (tracer-post.wgsl)     q^{n+1} = sources(scale * q*), in place in the destination buffer,
 //                                  and the precipitation rate for this step into `precip`
-// Post bindings: 0 Params, 1 TracerParams, 2 q^n (read), 3 q* / q^{n+1}, 4 precip, 5 diag, 6 rowInfo.
+// Post bindings: 0 Params, 1 TracerParams, 2 q^n (read), 3 q* / q^{n+1}, 4 precip, 5 diag, 6 rowInfo,
+// 7 accum (running sum of dP = precip * dt * rateScale, i.e. total precipitated q per cell; zero after reset).
 //
 // Exposed buffers: bufs (q ping-pong, `cur` = latest), precip (one f32 per cell, rate = precipitated q
 // per slider time unit during the last tick (flat per model time, sphere per model hour); rewritten
-// every tick, zero after reset; for display and the T8d latent-heating feedback), diag (4 f32 as above).
+// every tick, zero after reset; for display and the T8d latent-heating feedback), accum (display-only running
+// total of precipitated q per cell), diag (4 f32 as above).
 export function createTracer(device, geometry, swe, params, initial) {
   const C = GPUShaderStage.COMPUTE;
   const { nx, ny } = geometry;
@@ -53,6 +55,10 @@ export function createTracer(device, geometry, swe, params, initial) {
 
   const precip = device.createBuffer({
     label: 'tracer-precip', size: cellCount * 4,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  const accum = device.createBuffer({
+    label: 'tracer-accum', size: cellCount * 4,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
   const diag = device.createBuffer({
@@ -92,6 +98,7 @@ export function createTracer(device, geometry, swe, params, initial) {
     { binding: 4, visibility: C, buffer: { type: 'storage' } },
     { binding: 5, visibility: C, buffer: { type: 'storage' } },
     { binding: 6, visibility: C, buffer: { type: 'read-only-storage' } },
+    { binding: 7, visibility: C, buffer: { type: 'storage' } },
   ]});
   const postModule = device.createShaderModule({ label: 'tracer-post', code: withParams(postWGSL) });
   const postPipeline = (entryPoint) => device.createComputePipeline({
@@ -134,13 +141,14 @@ export function createTracer(device, geometry, swe, params, initial) {
       { binding: 4, resource: { buffer: precip } },
       { binding: 5, resource: { buffer: diag } },
       { binding: 6, resource: { buffer: rowInfoBuf } },
+      { binding: 7, resource: { buffer: accum } },
     ],
   }));
 
   let cur = 0;
 
   return {
-    bufs, precip, diag,
+    bufs, precip, accum, diag,
     get cur() { return cur; },
     setParams,
     tick(encoder, sweCur) {
@@ -160,10 +168,11 @@ export function createTracer(device, geometry, swe, params, initial) {
       device.queue.writeBuffer(bufs[0], 0, new Float32Array(cellCount));
       device.queue.writeBuffer(bufs[1], 0, new Float32Array(cellCount));
       device.queue.writeBuffer(precip, 0, new Float32Array(cellCount));
+      device.queue.writeBuffer(accum, 0, new Float32Array(cellCount));
       device.queue.writeBuffer(diag, 0, new Float32Array(4));
       cur = 0;
     },
     destroy() { bufs.forEach(b => b.destroy()); tparamsBuf.destroy(); tableBuf.destroy();
-      precip.destroy(); diag.destroy(); rowInfoBuf.destroy(); },
+      precip.destroy(); accum.destroy(); diag.destroy(); rowInfoBuf.destroy(); },
   };
 }

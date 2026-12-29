@@ -5,13 +5,25 @@
 //   3 — h2 interface:          h2·gain
 //   4 — barotropic vorticity:  (H·ζ1 + H2·ζ2)/(H+H2)·gain
 //   5 — baroclinic vorticity:  (ζ1 − ζ2)·gain
-//   6 — tracer q:              q·gain  (moisture)
+//   6 — tracer q:              2·(q/q_sat_eq)·gain/5 − 1   (moisture; same mapping as render-sphere.wgsl)
+//   7 — precipitation rate:    (P/(q_sat_eq·P_REF))·gain/5   (dark ocean blue = dry, bright = raining)
+//   8 — accumulated precip:    (A/(q_sat_eq·ACC_REF))·gain/5 (A = total precipitated q since reset)
+// q_sat_eq = Params.q_sat (equatorial saturation humidity, set by sim.js). Modes 6-8 use the SAME
+// constants and gain semantics as render-sphere.wgsl (GAIN_REF = 5 is the tracer-mode default gain).
 
 @group(0) @binding(0) var<uniform>        params: Params;
 @group(0) @binding(1) var<storage, read>  field:  array<f32>;
 @group(0) @binding(2) var<storage, read>  tracer: array<f32>;
+@group(0) @binding(3) var<storage, read>  precip: array<f32>;   // precipitation rate of the last tick
+@group(0) @binding(4) var<storage, read>  accum:  array<f32>;   // accumulated precipitation
 
 const PI: f32 = 3.14159265358979;
+// Moisture display scales, identical in render-sphere.wgsl (keep in sync). Rates are per slider time
+// unit (flat per model time, sphere per model hour; both default k_evap = 0.01), as in tracer-state.js.
+const GAIN_REF: f32 = 5.0;    // moisture-mode default gain: colour range = 0..q_sat_eq at this gain
+const P_REF: f32    = 0.006;  // precip rate (fraction of q_sat_eq per slider time unit) that maps to colour 1 at gain 5;
+                              // sphere WS5 at 10 d: p99 ~1.1, max ~2; flat demo: max ~0.4 (flat default gain for mode 7 is 8)
+const ACC_REF: f32  = 2.0;    // accumulated precip (fraction of q_sat_eq) that maps to colour 1 at gain 5
 
 struct VertOut {
   @builtin(position) pos: vec4f,
@@ -86,12 +98,15 @@ fn fs(in: VertOut) -> @location(0) vec4f {
     let z2    = (z2_dv - z2_du) * 0.5;
     val = (z1 - z2) * params.gain;
   } else if params.mode == 6u {
-    // Tracer / moisture: normalize by q_sat so the full colormap is used.
-    // q=0 (dry) → −1 → deep indigo
-    // q=q_sat/2 → 0 → ocean blue
-    // q=q_sat (saturated) → +1 → seafoam
-    let q_norm = tracer[j*nx + i] / max(params.q_sat, 0.001);
-    val = (q_norm - 0.5) * 2.0 * params.gain;
+    // Tracer / moisture: q / q_sat_eq, 0 (dry) → −1 indigo, q_sat_eq/2 → 0 ocean blue,
+    // q_sat_eq → +1 seafoam at the default gain 5; higher gain stretches the low-moisture range.
+    val = 2.0 * tracer[j*nx + i] / max(params.q_sat, 0.001) * (params.gain / GAIN_REF) - 1.0;
+  } else if params.mode == 7u {
+    // linear: dry = 0 = ocean blue, heavy rain = 1 = seafoam; the faint drizzle that sits at RH_crit in
+    // the saturated tropics stays dark (raise the gain to see it)
+    val = max(precip[j*nx + i], 0.0) / (P_REF * max(params.q_sat, 0.001)) * (params.gain / GAIN_REF);
+  } else if params.mode == 8u {
+    val = accum[j*nx + i] / (ACC_REF * max(params.q_sat, 0.001)) * (params.gain / GAIN_REF);
   } else {
     // Mode 0: h1 anomaly relative to thermal equilibrium
     let h    = field[h1o + j*nx + i];
