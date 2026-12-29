@@ -1,0 +1,11 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>flat-longrun</title>
+<style>body{font:13px monospace;background:#111;color:#ddd;padding:12px}pre{white-space:pre-wrap}</style></head>
+<body>
+<h3>Flat model long-run grid-scale diagnostic (T14)</h3>
+<p>Steps the flat model (default parameters unless overridden by query string) and every <code>every</code>
+ steps reads back the state and reports max|h1|, max|u1|, max|h2| and the amplitude of the (pi,pi),
+ (pi,0), (0,pi) Fourier modes of h1 (2D DFT on the CPU). See tests/flat-longrun.js for the query keys.</p>
+<pre id="out">running...</pre>
+<script type="module" src="./flat-longrun.js"></script>
+</body></html>

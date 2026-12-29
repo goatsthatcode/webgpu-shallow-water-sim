@@ -57,6 +57,8 @@ The averaging is equivalent to baking in numerical diffusion of `dx²/(4dt)·∇
 
 Because LF sits exactly at `|G(k=π)| = 1` at the Nyquist frequency, adding any explicit hyperdiffusion (ν₄) would push `|G| > 1` and immediately blow up. ν₄ is silently ignored in LF mode.
 
+For the same reason the Newtonian relaxation is applied to the LF-averaged `h₁` rather than the centre value: the averaging maps the `(π,π)` checkerboard to `−1×` itself and the centred differences cannot see it, so a damping term on the centre value gives `G = −(1 + dt/τ)` and the checkerboard grows ×3.8 per 1000 steps at the default τ = 300 (visible from about step 14000). On the averaged value `G = a·(1 − dt/τ)` with `|a| ≤ 1`, which damps it. Coriolis is still forward Euler on centre values, which amplifies by `√(1 + (f·dt)²)` per step at both `(0,0)` and `(π,π)`. LF is therefore only usable for small `f_eff·dt`: README recipes 3/4 with f ≥ 0.08, or with β ≥ 0.01 (the beta-plane `f_eff` reaches 1.3 at the domain edge), grow without bound in LF, so use RK4 for them.
+
 Stability limit: `c·dt·(1/dx + 1/dy) ≤ 1` → safe for H ≤ 1.56 with dx = 1, dt = 0.4. UI caps H at 1.0.
 
 **RK4 (4th order)**

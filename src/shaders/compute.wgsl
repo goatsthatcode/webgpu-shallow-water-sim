@@ -6,6 +6,15 @@
 // subtracting flux divergence. Numerical diffusion dx²/(4dt)·∇² is baked in;
 // explicit ν₄ is NOT applied (would push |G|>1 at Nyquist → blowup).
 //
+// Relaxation is evaluated on the LF-averaged h1 (h1_avg), not the centre value (T14). The 4-point
+// average maps the (π,π) checkerboard mode to −1× itself and the centred differences do not see it, so
+// a damping source on the centre value gives G = −1 − dt/τ: |G| = 1 + dt/τ, growth ×3.79 per 1000 steps
+// at the default τ = 300 (grid-scale h1 checkerboard from ~step 14000). On h1_avg the source gives
+// G = a·(1 − dt/τ) (a = LF average symbol, |a| ≤ 1), which damps every mode. At resolved scales the
+// change is dt/τ·(h1_avg − h1) = dt/τ·∇²h1/4, smaller than LF's own diffusion by the factor dt/τ.
+// Coriolis still uses centre values: at (π,π) both forms give |G| = √(1 + (f dt)²), the same as the
+// uniform inertial oscillation (forward-Euler rotation), so changing it would not help there.
+//
 // Stability limit: c_bt·dt·(1/dx+1/dy) ≤ 1  where  c_bt = √(H+H2).
 //
 // Latent heating (T8d, docs/SPEC-T8-tracers.md decision 4): h1 += dt·λ·(P − mean P), with P the
@@ -40,8 +49,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   let u2o = 4u * nx * ny;
   let v2o = 5u * nx * ny;
 
-  // Center values (for Coriolis and relaxation)
-  let h1_c = src[h1o + j*nx + i];
+  // Center values (for Coriolis)
   let u1_c = src[u1o + j*nx + i];
   let v1_c = src[v1o + j*nx + i];
   let u2_c = src[u2o + j*nx + i];
@@ -78,7 +86,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
 
   let f_eff     = params.f + params.beta * (f32(j) - f32(ny) * 0.5);
   let h1_eq     = -params.A_eq * cos(2.0 * PI * f32(j) / f32(ny));
-  let dh1_relax = select(0.0, -(h1_c - h1_eq) / params.tau, params.tau > 0.0);
+  let dh1_relax = select(0.0, -(h1_avg - h1_eq) / params.tau, params.tau > 0.0); // on h1_avg: see header (T14)
 
   // ── Layer 1 ────────────────────────────────────────────────────────────
   let h1_new = h1_avg
