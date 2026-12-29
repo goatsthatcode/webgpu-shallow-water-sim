@@ -20,18 +20,23 @@ const WG_SIZE = 8; // matches @workgroup_size(8, 8) in tracer.wgsl / tracer-sphe
 // Bindings of the advection kernel: 0 Params, 1 SWE state (read), 2 q source, 3 q destination,
 // 4 TracerParams, 5 table.
 //
-// One tick = three dispatches in one compute pass:
+// One tick = three dispatches in one compute pass (+2 for mean(P) while needed):
 //   advect  (cfg.wgsl)             q^n -> q* (semi-Lagrangian, no sources)
-//   reduce  (tracer-post.wgsl)     area-weighted totals of q^n and q*, diag = [pre, post, scale, 0]
+//   reduce  (tracer-post.wgsl)     area-weighted totals of q^n and q*, diag = [pre, post, scale, mean P]
 //   apply   (tracer-post.wgsl)     q^{n+1} = sources(scale * q*), in place in the destination buffer,
 //                                  and the precipitation rate for this step into `precip`
+//   pmean   (tracer-post.wgsl, cs_pmean_part + cs_pmean_final)  area-weighted global mean of `precip` -> diag[3] (T8d latent heating:
+//                                  the flat schemes read it on the next step). Only while setMeanNeeded(true)
+//                                  (sim: flat scheme and lambda != 0); turning it on refreshes diag[3] at once
+//                                  from the current precip, so the next scheme step never sees a stale mean.
 // Post bindings: 0 Params, 1 TracerParams, 2 q^n (read), 3 q* / q^{n+1}, 4 precip, 5 diag, 6 rowInfo,
-// 7 accum (running sum of dP = precip * dt * rateScale, i.e. total precipitated q per cell; zero after reset).
+// 7 accum (running sum of dP = precip * dt * rateScale, i.e. total precipitated q per cell; zero after reset),
+// 8 mean(P) partial sums (T8d). 6 storage bindings (WebGPU limit 8 per stage).
 //
 // Exposed buffers: bufs (q ping-pong, `cur` = latest), precip (one f32 per cell, rate = precipitated q
 // per slider time unit during the last tick (flat per model time, sphere per model hour); rewritten
 // every tick, zero after reset; for display and the T8d latent-heating feedback), accum (display-only running
-// total of precipitated q per cell), diag (4 f32 as above).
+// total of precipitated q per cell), diag (4 f32 as above; diag[3] = area-weighted mean of precip, 0 after reset).
 export function createTracer(device, geometry, swe, params, initial) {
   const C = GPUShaderStage.COMPUTE;
   const { nx, ny } = geometry;
@@ -65,6 +70,7 @@ export function createTracer(device, geometry, swe, params, initial) {
     label: 'tracer-diag', size: 16,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
+  const pmPart = device.createBuffer({ label: 'tracer-pmean-part', size: 2 * 64 * 4, usage: GPUBufferUsage.STORAGE });
   const rowInfo = cfg.rowInfo;
   const rowInfoBuf = device.createBuffer({
     label: 'tracer-rows', size: Math.max(16, rowInfo.byteLength),
@@ -99,6 +105,7 @@ export function createTracer(device, geometry, swe, params, initial) {
     { binding: 5, visibility: C, buffer: { type: 'storage' } },
     { binding: 6, visibility: C, buffer: { type: 'read-only-storage' } },
     { binding: 7, visibility: C, buffer: { type: 'storage' } },
+    { binding: 8, visibility: C, buffer: { type: 'storage' } }, // mean(P) partial sums (T8d)
   ]});
   const postModule = device.createShaderModule({ label: 'tracer-post', code: withParams(postWGSL) });
   const postPipeline = (entryPoint) => device.createComputePipeline({
@@ -108,6 +115,13 @@ export function createTracer(device, geometry, swe, params, initial) {
   });
   const reducePipeline = postPipeline('cs_reduce');
   const applyPipeline  = postPipeline('cs_apply');
+  const pmeanPartPipeline  = postPipeline('cs_pmean_part');
+  const pmeanFinalPipeline = postPipeline('cs_pmean_final');
+  const NPART = 64; // = NPART in tracer-post.wgsl
+  const encodeMean = (pass) => {
+    pass.setPipeline(pmeanPartPipeline);  pass.dispatchWorkgroups(NPART);
+    pass.setPipeline(pmeanFinalPipeline); pass.dispatchWorkgroups(1);
+  };
 
   const pipeline = device.createComputePipeline({
     label: 'tracer',
@@ -142,15 +156,30 @@ export function createTracer(device, geometry, swe, params, initial) {
       { binding: 5, resource: { buffer: diag } },
       { binding: 6, resource: { buffer: rowInfoBuf } },
       { binding: 7, resource: { buffer: accum } },
+      { binding: 8, resource: { buffer: pmPart } },
     ],
   }));
 
   let cur = 0;
+  let meanNeeded = false;
 
   return {
     bufs, precip, accum, diag,
     get cur() { return cur; },
     setParams,
+    // Latent heating (T8d): dispatch the mean(P) pair every tick only while some scheme reads diag[3].
+    setMeanNeeded(on) {
+      if (on && !meanNeeded) { // refresh now (own submission, queued before the next frame)
+        const enc = device.createCommandEncoder({ label: 'tracer-pmean-refresh' });
+        const pass = enc.beginComputePass({ label: 'tracer-pmean' });
+        pass.setBindGroup(0, postBgs[cur]); // reads only precip + rowInfo, writes pm_part + diag[3]
+        encodeMean(pass);
+        pass.end();
+        device.queue.submit([enc.finish()]);
+      }
+      meanNeeded = !!on;
+    },
+    get meanNeeded() { return meanNeeded; },
     tick(encoder, sweCur) {
       const pass = encoder.beginComputePass({ label: 'tracer' });
       pass.setPipeline(pipeline);
@@ -161,6 +190,7 @@ export function createTracer(device, geometry, swe, params, initial) {
       pass.dispatchWorkgroups(1);
       pass.setPipeline(applyPipeline);
       pass.dispatchWorkgroups(Math.ceil(nx / WG_SIZE), Math.ceil(ny / WG_SIZE));
+      if (meanNeeded) encodeMean(pass);
       pass.end();
       cur = 1 - cur;
     },
@@ -173,6 +203,6 @@ export function createTracer(device, geometry, swe, params, initial) {
       cur = 0;
     },
     destroy() { bufs.forEach(b => b.destroy()); tparamsBuf.destroy(); tableBuf.destroy();
-      precip.destroy(); accum.destroy(); diag.destroy(); rowInfoBuf.destroy(); },
+      precip.destroy(); accum.destroy(); diag.destroy(); rowInfoBuf.destroy(); pmPart.destroy(); },
   };
 }

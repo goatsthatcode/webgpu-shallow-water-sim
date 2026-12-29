@@ -1,10 +1,14 @@
 import computeWGSL from '../shaders/compute.wgsl?raw';
 import { withParams } from '../params.js';
+import { latentSourceBuffers } from './latent.js';
 
 const WG = 8;
 
-// ctx: { bufs, paramsBuf, metricBuf, nx, ny }  (metricBuf not yet bound by this scheme)
-export function createLaxFriedrichs(device, { bufs, paramsBuf, nx, ny }) {
+// ctx: { bufs, paramsBuf, metricBuf, nx, ny, precip?, diag? }  (metricBuf not yet bound by this scheme)
+//   precip / diag: the tracer's precipitation-rate and diag buffers (latent heating, Params.lambda;
+//   diag[3] = mean precip). Without them (standalone tests) zero dummies are bound: no source.
+export function createLaxFriedrichs(device, { bufs, paramsBuf, nx, ny, precip, diag }) {
+  const src = latentSourceBuffers(device, nx * ny, precip, diag);
   const pipeline = device.createComputePipeline({
     label: 'lf', layout: 'auto',
     compute: {
@@ -19,11 +23,13 @@ export function createLaxFriedrichs(device, { bufs, paramsBuf, nx, ny }) {
       { binding: 0, resource: { buffer: paramsBuf } },
       { binding: 1, resource: { buffer: bufs[0] } },
       { binding: 2, resource: { buffer: bufs[1] } },
+      ...src.entries,
     ]}),
     device.createBindGroup({ label: 'lf B→A', layout, entries: [
       { binding: 0, resource: { buffer: paramsBuf } },
       { binding: 1, resource: { buffer: bufs[1] } },
       { binding: 2, resource: { buffer: bufs[0] } },
+      ...src.entries,
     ]}),
   ];
 
@@ -41,7 +47,8 @@ export function createLaxFriedrichs(device, { bufs, paramsBuf, nx, ny }) {
       pass.end();
     },
     get readBuf() { return cur; },
+    needsPrecipMean: true, // reads tracer diag[3] for the latent-heating source (sim.syncLatent)
     setCur(c)    { cur = c; },
-    destroy()    {},
+    destroy()    { src.destroy(); },
   };
 }

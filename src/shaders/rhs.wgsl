@@ -16,10 +16,17 @@
 //
 // where g' = g·(ρ₂−ρ₁)/ρ₂ is the reduced gravity (internal wave speed
 // c₂ = √(g'·H·H2/(H+H2))).  Thermal relaxation applied to upper layer only.
+//
+// Latent heating (T8d): dh1/dt += λ·(P − mean P), P = tracer precipitation rate (q per model time) from
+// the previous tracer step, mean P = pdiag[3] (tracer-post.wgsl cs_pmean_part/_final). P is lagged, so the same
+// value is used in all four RK4 stages (constant over the step). Added as a separate final term so
+// that λ = 0 leaves the tendency bit-identical.
 
 @group(0) @binding(0) var<uniform>             params: Params;
 @group(0) @binding(1) var<storage, read>       src:    array<f32>;
 @group(0) @binding(2) var<storage, read_write> dst:    array<f32>;
+@group(0) @binding(3) var<storage, read>       precip: array<f32>;  // tracer precipitation rate (lagged)
+@group(0) @binding(4) var<storage, read>       pdiag:  array<f32>;  // tracer diag; [3] = mean precip
 
 const g:  f32 = 1.0;
 const PI: f32 = 3.14159265358979;
@@ -98,9 +105,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   let dh1_relax = select(0.0, -(h1_c - h1_eq) / params.tau, params.tau > 0.0);
 
   // ── Layer 1 ────────────────────────────────────────────────────────────
-  dst[h1o + j*nx + i] = -params.H * ((u1_r - u1_l) + (v1_u - v1_d)) * inv2dx
-                        + dh1_relax
-                        - params.nu4 * biharm(h1o, i, j, nx, ny);
+  let dh1 = -params.H * ((u1_r - u1_l) + (v1_u - v1_d)) * inv2dx
+            + dh1_relax
+            - params.nu4 * biharm(h1o, i, j, nx, ny);
+  dst[h1o + j*nx + i] = dh1 + params.lambda * (precip[j*nx + i] - pdiag[3]);
   dst[u1o + j*nx + i] = -g * dsurf_dx + f_eff * v1_c
                         - params.nu4 * biharm(u1o, i, j, nx, ny);
   dst[v1o + j*nx + i] = -g * dsurf_dy - f_eff * u1_c

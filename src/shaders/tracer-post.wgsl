@@ -9,6 +9,14 @@
 //                              the scaling itself), then evaporation toward q_sat and precipitation above
 //                              RH_crit * q_sat in the limited form of src/tracer-physics.js. Writes the
 //                              precipitation rate (q per slider time unit: dP / (dt rate_scale)) to `precip`.
+//   cs_pmean_part + cs_pmean_final (after cs_apply, T8d; dispatched only while a scheme reads it, i.e. flat
+//                              with lambda != 0, see tracer-state.js setMeanNeeded)  area-weighted global mean of the new precipitation
+//                              rate into diag[3]: sum(w P) / sum(w) over all cells (flat: plain mean). Read
+//                              by the flat SWE schemes (LF compute.wgsl, RK4 rhs.wgsl) for the latent-heating
+//                              source lambda (P - mean P) on the NEXT step (P lagged one tracer step). The
+//                              sphere scheme does not use it (it drops the l = 0 coefficient instead).
+// diag = [pre, post, scale, mean P]; cs_reduce leaves diag[3] alone (it holds the previous tick's mean P
+// until cs_pmean_final of a later tick rewrites it).
 // `accum` (T8c) adds dP every tick: accumulated precipitation in q units, for the display only.
 // q_sat(x) = q_sat0 exp(gamma Tproxy(row)); Tproxy per row is geometry-specific: rowinfo[j].y.
 
@@ -31,6 +39,7 @@ struct TracerParams {
 @group(0) @binding(5) var<storage, read_write> diag:    array<f32>;
 @group(0) @binding(6) var<storage, read>       rowinfo: array<vec2f>;
 @group(0) @binding(7) var<storage, read_write> accum:   array<f32>;  // running total of precipitated q (display only)
+@group(0) @binding(8) var<storage, read_write> pm_part: array<f32>;  // mean(P) partial sums, 2 x NPART (T8d)
 
 const RED: u32 = 256u;
 var<workgroup> wa: array<f32, 256>;
@@ -56,7 +65,6 @@ fn cs_reduce(@builtin(local_invocation_index) t: u32) {
     let pre = wa[0]; let post = wb[0];
     diag[0] = pre; diag[1] = post;
     diag[2] = select(1.0, pre / post, tparams.fixer != 0.0 && post > 0.0);
-    diag[3] = 0.0;
   }
 }
 
@@ -75,4 +83,38 @@ fn cs_apply(@builtin(global_invocation_id) gid: vec3u) {
   q_post[k] = max(0.0, q1 - dp);
   precip[k] = dp / dtr;
   accum[k] += dp;
+}
+
+// Two-stage mean(P) (T8d): cs_pmean_part, NPART workgroups (workgroup g sums rows g, g + NPART, ...),
+// writes (sum w P, sum w) to pm_part[2g..]; cs_pmean_final (one workgroup) adds the NPART pairs into diag[3].
+const NPART: u32 = 64u;
+@compute @workgroup_size(256)
+fn cs_pmean_part(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) wid: vec3u) {
+  let nx = params.width;
+  var a = 0.0; var b = 0.0;
+  for (var j = wid.x; j < params.height; j += NPART) {
+    let w = rowinfo[j].x;
+    var r = 0.0; var c = 0.0;
+    for (var i = t; i < nx; i += RED) { r += precip[j * nx + i]; c += 1.0; }
+    a += w * r;
+    b += w * c;
+  }
+  wa[t] = a; wb[t] = b;
+  workgroupBarrier();
+  for (var s = RED / 2u; s > 0u; s = s >> 1u) {
+    if (t < s) { wa[t] += wa[t + s]; wb[t] += wb[t + s]; }
+    workgroupBarrier();
+  }
+  if (t == 0u) { pm_part[2u * wid.x] = wa[0]; pm_part[2u * wid.x + 1u] = wb[0]; }
+}
+
+@compute @workgroup_size(64)
+fn cs_pmean_final(@builtin(local_invocation_index) t: u32) {
+  wa[t] = pm_part[2u * t]; wb[t] = pm_part[2u * t + 1u];
+  workgroupBarrier();
+  for (var s = NPART / 2u; s > 0u; s = s >> 1u) {
+    if (t < s) { wa[t] += wa[t + s]; wb[t] += wb[t + s]; }
+    workgroupBarrier();
+  }
+  if (t == 0u) { diag[3] = wa[0] / wb[0]; }
 }

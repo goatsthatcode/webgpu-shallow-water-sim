@@ -196,6 +196,12 @@
       <input type="range" id="prec-slider" min="0" max="5" step="0.1" value="2.0" style="width:90px">
       <span class="val" id="prec-val">2.0</span>
     </label>
+    <span class="dim">|</span>
+    <label id="lambda-label" title="Latent-heating feedback: where it rains, the condensed moisture adds depth to the active layer (upper layer h₁ on flat, the fluid depth on the sphere), dh/dt = λ (P − mean P). The global mean is subtracted, so the mean depth does not drift. 0 = off (passive moisture). Large values give a runaway moist feedback; the slider range is half of the largest value that stayed well-behaved in long test runs.">
+      latent heating λ <span class="hint" id="lambda-hint">(depth per unit q)</span>
+      <input type="range" id="lambda-slider" min="0" max="0.1" step="0.005" value="0" style="width:90px">
+      <span class="val" id="lambda-val">0</span>
+    </label>
   </div>
 
   <script type="module" src="/src/main.js"></script>

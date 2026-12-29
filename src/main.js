@@ -49,6 +49,10 @@ const qsatSlider = document.getElementById('qsat-slider');
 const qsatVal    = document.getElementById('qsat-val');
 const precSlider = document.getElementById('prec-slider');
 const precVal    = document.getElementById('prec-val');
+const lambdaSlider = document.getElementById('lambda-slider');
+const lambdaVal    = document.getElementById('lambda-val');
+const lambdaLabel  = document.getElementById('lambda-label');
+const lambdaHint   = document.getElementById('lambda-hint');
 
 const presetSelect = document.getElementById('preset-select');
 const presetLabel  = document.getElementById('preset-label');
@@ -57,7 +61,7 @@ const evapLabel = document.getElementById('evap-label');
 const precLabel = document.getElementById('prec-label');
 const evapHint  = document.getElementById('evap-hint');
 const precHint  = document.getElementById('prec-hint');
-const baseTitles = { evap: evapLabel.title, prec: precLabel.title };
+const baseTitles = { evap: evapLabel.title, prec: precLabel.title, lambda: lambdaLabel.title };
 
 const layer1Btn  = document.getElementById('layer1-btn');
 const layer2Btn  = document.getElementById('layer2-btn');
@@ -278,6 +282,18 @@ function syncGain(sim) {
   gainVal.textContent = sim.gain.toFixed(0);
 }
 
+// Latent-heating slider: range and unit per geometry (geometry.latentHeating = { max, step, unit, digits });
+// sim resets lambda to 0 on a geometry switch (the units differ), so the slider follows sim.lambda.
+function fmtLambda(sim, v) { return v.toFixed(sim.geometry.latentHeating?.digits ?? 3); }
+function applyLambdaRange(sim) {
+  const lh = sim.geometry.latentHeating ?? { max: 0.1, step: 0.005, unit: '' };
+  lambdaSlider.min = 0; lambdaSlider.max = lh.max; lambdaSlider.step = lh.step;
+  lambdaSlider.value = sim.lambda;
+  lambdaVal.textContent = fmtLambda(sim, sim.lambda);
+  lambdaHint.textContent = `(${lh.unit})`;
+  lambdaLabel.title = `${baseTitles.lambda} Units: ${lh.unit}; range 0..${lh.max}.`;
+}
+
 function applyGeometryUI(sim) {
   const g = sim.geometry;
   while (schemeSelect.options.length) schemeSelect.remove(0);
@@ -301,6 +317,7 @@ function applyGeometryUI(sim) {
   precHint.textContent = `(precipitation, ${unit})`;
   evapLabel.title = `${baseTitles.evap} Units: ${unit}.`;
   precLabel.title = `${baseTitles.prec} Units: ${unit}.`;
+  applyLambdaRange(sim);
   refreshDisplayOptions(sim);
   syncGain(sim);
   applyHLabels(sim);
@@ -489,6 +506,12 @@ async function main() {
     const v = parseFloat(precSlider.value);
     sim.setKPrec(v);
     precVal.textContent = v.toFixed(1);
+  });
+
+  lambdaSlider.addEventListener('input', () => {
+    const v = parseFloat(lambdaSlider.value);
+    sim.setLambda(v); // live, no reset
+    lambdaVal.textContent = fmtLambda(sim, v);
   });
 
   layer1Btn.addEventListener('click', () => {

@@ -13,7 +13,7 @@ const PRESETS = [
   { id: 'default', label: 'default',
     values: { 'f-slider': 0, 'beta-slider': 0, 'Aeq-slider': 0.3, 'tau-slider': 300, 'H-slider': 0.25, 'H2-slider': 0.25,
               'gp-slider': 0.02, 'nu4-slider': 0.01, 'evap-slider': 0.01, 'prec-slider': 2, 'qsat-slider': 1,
-              'sigma-slider': 0.1, 'speed-slider': 2 },
+              'sigma-slider': 0.1, 'speed-slider': 2, 'lambda-slider': 0 },
     scheme: 'lax-friedrichs', layers: 2, display: 0 },
   // The flat model is LINEAR (no self-advection), so its flow never stirs by itself: this preset starts from
   // a wide (sigma 0.2), geostrophically adjusted height bump (small H: deformation radius ~ 9 cells, bump
@@ -23,7 +23,7 @@ const PRESETS = [
   { id: 'moisture-demo', label: 'moisture demo (jets + eddies)',
     values: { 'f-slider': 0.03, 'beta-slider': 0.002, 'Aeq-slider': 0.3, 'tau-slider': 1500, 'H-slider': 0.08, 'H2-slider': 0.08,
               'gp-slider': 0.02, 'nu4-slider': 0.01, 'evap-slider': 0.003, 'prec-slider': 2, 'qsat-slider': 1,
-              'sigma-slider': 0.2, 'speed-slider': 10 },
+              'sigma-slider': 0.2, 'speed-slider': 10, 'lambda-slider': 0 },
     scheme: 'rk4', layers: 2, display: 6 },
 ];
 
@@ -72,6 +72,10 @@ export function createFlatGeometry(device) {
     // for q in 0..q_sat_eq, P_REF / ACC_REF) so the default is readable without touching gain.
     defaultGainFor(mode) { return DISPLAY_GAIN[mode] ?? 5; },
     moistureUnit: 'per time unit', // shown in the k_evap / k_prec labels (rateScale 1)
+    // Latent-heating slider (T8d): lambda in h1 units per unit q precipitated. Moisture-demo runs (RK4,
+    // 20000-40000 steps) stay bounded up to lambda ~0.2 (beyond it a moist runaway grows: 0.25 -> max|u|
+    // 4x and still rising; no NaN even at 30, the flat model is linear); the slider max is half of that.
+    latentHeating: { max: 0.1, step: 0.005, unit: 'h₁ per unit q', digits: 3 },
     // Presets: parameter sets applied by main.js (slider ids -> values, dispatched as slider input events,
     // so every listener runs), then scheme / layer count / display mode, then a reset. The first entry
     // is the page's initial state ('default' restores it); presets may be empty or absent.

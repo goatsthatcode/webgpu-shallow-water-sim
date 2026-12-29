@@ -1,12 +1,15 @@
 import rhsWGSL   from '../shaders/rhs.wgsl?raw';
 import blendWGSL from '../shaders/blend.wgsl?raw';
 import { withParams } from '../params.js';
+import { latentSourceBuffers } from './latent.js';
 
 const WG_RHS   = 8;
 const WG_BLEND = 256;
 
-// ctx: { bufs, paramsBuf, metricBuf, nx, ny }  (metricBuf not yet bound by this scheme)
-export function createRK4(device, { bufs, paramsBuf, nx, ny }) {
+// ctx: { bufs, paramsBuf, metricBuf, nx, ny, precip?, diag? }  (metricBuf not yet bound by this scheme)
+//   precip / diag: tracer buffers for the latent-heating source in rhs.wgsl (see latent.js).
+export function createRK4(device, { bufs, paramsBuf, nx, ny, precip, diag }) {
+  const src = latentSourceBuffers(device, nx * ny, precip, diag);
   const fieldBytes  = nx * ny * 6 * 4;
   const totalCells  = nx * ny * 6;
   const blendGroups = Math.ceil(totalCells / WG_BLEND);
@@ -24,6 +27,8 @@ export function createRK4(device, { bufs, paramsBuf, nx, ny }) {
     { binding: 0, visibility: C, buffer: { type: 'uniform' } },
     { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
     { binding: 2, visibility: C, buffer: { type: 'storage' } },
+    { binding: 3, visibility: C, buffer: { type: 'read-only-storage' } }, // precip (latent heating)
+    { binding: 4, visibility: C, buffer: { type: 'read-only-storage' } }, // tracer diag ([3] = mean P)
   ]});
 
   const blendBGL = device.createBindGroupLayout({ entries: [
@@ -54,17 +59,20 @@ export function createRK4(device, { bufs, paramsBuf, nx, ny }) {
       { binding: 0, resource: { buffer: paramsBuf } },
       { binding: 1, resource: { buffer: bufs[0] } },
       { binding: 2, resource: { buffer: buf_k } },
+      ...src.entries,
     ]}),
     device.createBindGroup({ label: 'rhs-1', layout: rhsBGL, entries: [
       { binding: 0, resource: { buffer: paramsBuf } },
       { binding: 1, resource: { buffer: bufs[1] } },
       { binding: 2, resource: { buffer: buf_k } },
+      ...src.entries,
     ]}),
   ];
   const rhs_stage_bg = device.createBindGroup({ label: 'rhs-stage', layout: rhsBGL, entries: [
     { binding: 0, resource: { buffer: paramsBuf } },
     { binding: 1, resource: { buffer: buf_stage } },
     { binding: 2, resource: { buffer: buf_k } },
+    ...src.entries,
   ]});
 
   // Blend stages 1-3: buf_n varies with cur; buf_stage and buf_acc are always the same.
@@ -157,11 +165,13 @@ export function createRK4(device, { bufs, paramsBuf, nx, ny }) {
       for (let s = 0; s < substeps; s++) step(encoder);
     },
     get readBuf() { return cur; },
+    needsPrecipMean: true, // reads tracer diag[3] for the latent-heating source (sim.syncLatent)
     setCur(c)    { cur = c; },
     destroy() {
       buf_k.destroy();
       buf_stage.destroy();
       buf_acc.destroy();
+      src.destroy();
     },
   };
 }

@@ -26,6 +26,7 @@ export const SLOTS = {
   layerMode: [15, 'u32'],
   q_sat:     [16, 'f32'],
   h_ref:     [17, 'f32'], // sphere render only: reference depth (m); 0 and unused for flat
+  lambda:    [18, 'f32'], // latent heating (T8d): h1 added per unit q precipitated (flat LF/RK4); default 0
 };
 
 // Prepend the shared Params struct to a shader's source.

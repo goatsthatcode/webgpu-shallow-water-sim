@@ -22,6 +22,10 @@
 //   components on the grid and multiplies by cos(phi) internally.
 //   The scalar term is assembled spectrally: analysis(KE) + Phi' + Phi_s (Phi' and
 //   Phi_s are already spectral; avoids a synthesis/analysis round trip of Phi').
+//   Optional latent-heating source (T8d, off by default): d Phi'/dt += S, S = analysis(g lambda P)
+//   with the (l=0, m=0) coefficient dropped, i.e. g lambda (P - area mean P), P in 1/s. Set with
+//   sw.setPhiSource(Pgrid, g*lambda) (null / scale 0 clears it). S_00 = 0 exactly, so Phi'_00 (mass)
+//   is untouched; S is held fixed during a step (the precipitation field is lagged).
 //
 // TIME STEPPING
 //   Classical RK4 on the spectral state (zeta, delta, phi), then (operator split, once
@@ -37,6 +41,7 @@
 //   sw.tendency(state, keep=false) -> dstate   (keep: dstate.stages = grid/spectral intermediates)
 //   sw.rk4Step(state, dt, keep=false) -> new state (filter applied); keep: .stages = {k1..k4, s2..s4, unfiltered}
 //   sw.applyFilter(state, dt) -> new state
+//   sw.setPhiSource(Pgrid | null, scale) -> source spectrum (or null); see EQUATIONS
 //   sw.heightGrid(state) -> free-surface h on the grid (m)
 //   sw.diagnostics(state) -> { mass, energy, enstrophy, hmin, hmax, ... }
 //   state = { zeta, delta, phi, t }  (Float64Array spectra, t in seconds)
@@ -168,7 +173,16 @@ export function createSWESphereCPU({
   const sw = {
     sht: S, T, nlat, nlon, a, Omega, g, filter, linear, wArea, lOf, fGrid: fStandard, fStandard,
     PhiBar: 0, phisSpec: new Float64Array(nsf), phisGrid: new Float64Array(ng),
+    phiSource: null, // latent-heating source spectrum for d Phi'/dt (setPhiSource), null = off
   };
+
+  // Latent-heating source (T8d): S = analysis(scale * P) with S_00 = 0 (mean removed exactly).
+  function setPhiSource(P, scale = 1) {
+    if (!P || scale === 0) return (sw.phiSource = null);
+    const src = S.analysis(Float64Array.from(P, (x) => scale * x));
+    src[0] = 0; src[1] = 0;
+    return (sw.phiSource = src);
+  }
 
   const zeros = () => new Float64Array(nsf);
   const axpy = (y, alpha, x) => { const o = new Float64Array(y.length); for (let i = 0; i < y.length; i++) o[i] = y[i] + alpha * x[i]; return o; };
@@ -205,6 +219,7 @@ export function createSWESphereCPU({
       ddelta[i] = dcEta.curl[i] - lapBern[i];
       dphi[i] = -sw.PhiBar * s.delta[i] - dcPhi.div[i];
     }
+    if (sw.phiSource) for (let i = 0; i < nsf; i++) dphi[i] += sw.phiSource[i];
     const out = { zeta: dzeta, delta: ddelta, phi: dphi };
     if (keep) out.stages = { psi, chi, u, v, zetaG, phiG, etaU, etaV, phiU, phiV, ke,
       divEta: dcEta.div, curlEta: dcEta.curl, divPhi: dcPhi.div, keSpec, bern, lapBern };
@@ -335,6 +350,6 @@ export function createSWESphereCPU({
     throw new Error(`makeIC: unknown case ${caseId}`);
   }
 
-  Object.assign(sw, { tendency, rk4Step, applyFilter, run, makeIC, fromGrid, heightGrid, diagnostics, errorNorms, integrate, filterRate });
+  Object.assign(sw, { setPhiSource, tendency, rk4Step, applyFilter, run, makeIC, fromGrid, heightGrid, diagnostics, errorNorms, integrate, filterRate });
   return sw;
 }

@@ -9,7 +9,7 @@
 //   state          : [zeta | delta | phi'] = 3*SF floats (same for stage buffers and acc)
 //   work buffer    : slot 0 = stage state A, slot 1 = stage state B, slot 2 = RK4 accumulator,
 //                    then (debug) 4 stages x 7 spectral fields at 3*SLOT
-//   case buffer    : [Phi_s spectral (SF) | PhiBar]
+//   case buffer    : [Phi_s spectral (SF) | PhiBar, 3 pad | latent source spectral (SF) at SRC = SF + 4]
 // Storage bindings per entry point are kept <= 6 (WebGPU default/mobile limit is 8 per stage).
 //   grid field     : row-major [j*NLON + i], j = 0 south; NG = NLAT*NLON floats
 //   FFT spectrum   : per row NBINS = NLON/2+1 complex bins, [row][bin] interleaved; FSPEC floats
@@ -29,8 +29,15 @@
 //              keSpec (scalar analysis), then
 //                d zeta  = -divEta
 //                d delta =  curlEta - lap(keSpec + phi' + phis)
-//                d phi'  = -PhiBar delta - divPhi
+//                d phi'  = -PhiBar delta - divPhi  (+ latent source S in the LATENT pipelines)
 //              and the RK4 update for this coefficient (fused; see below).
+//
+// Latent heating (T8d, once per step before stage 1, only recorded while lambda != 0):
+//   src_pw   : grid P (tracer precipitation rate) -> FFT input field 0 = prm.src * P,
+//              prm.src = g lambda rateScale (m^2/s^3 per unit P; rateScale converts P to per second)
+//   [forward FFT, NLAT rows]
+//   src_leg  : scalar analysis -> case buffer at SRC, with the (0,0) coefficient set to 0 (mass neutral:
+//              = analysis of g lambda (P - area mean P)). Held for all 4 stages (P is lagged, constant).
 
 const NBINS: u32 = NLON / 2u + 1u;
 const NTRI: u32 = (TRUNC + 1u) * (TRUNC + 2u) / 2u;
@@ -38,11 +45,16 @@ const SF: u32 = 2u * NTRI;
 const NG: u32 = NLAT * NLON;
 const FSPEC: u32 = NLAT * NBINS * 2u;
 const DBG: u32 = 3u * SLOT;
+const SRC: u32 = SF + 4u; // latent source spectrum offset in the case buffer
 
 override STAGE: u32 = 0u;
 override KEEP: bool = false;
+// LATENT: fwd_tend adds the latent-heating source spectrum (case buffer at SRC) to d phi'/dt. Separate
+// pipelines (built only once lambda != 0), so the lambda = 0 pipelines compile exactly the T7b arithmetic.
+override LATENT: bool = false;
 
-struct Prm { dt: f32, g: f32, pad0: f32, pad1: f32 }
+// src = g * lambda * rateScale (latent-heating source scale, used by src_pw; the LATENT pipelines add it)
+struct Prm { dt: f32, g: f32, src: f32, pad1: f32 }
 
 // shared read-only tables
 // (Pbar, H) interleaved; legendre.js layout: block for m at NLAT*specOffset(m), (j,k) at j*(T-m+1)+k
@@ -173,6 +185,11 @@ const CPW: u32 = 64u / JSPLIT; // coefficients per workgroup
 const NH: u32 = NLAT / 2u;
 var<workgroup> red : array<array<vec2<f32>, 7>, 64>;
 
+fn latent_add(dp: vec2<f32>, i: u32) -> vec2<f32> {
+  if (LATENT) { return dp + vec2<f32>(fw_case[SRC + i], fw_case[SRC + i + 1u]); }
+  return dp;
+}
+
 fn fl5(j: u32, m: u32, f: u32) -> vec2<f32> {
   let o = f * FSPEC + 2u * (j * NBINS + m);
   return vec2<f32>(fw_spec[o], fw_spec[o + 1u]);
@@ -224,7 +241,7 @@ fn fwd_tend(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_ind
   let bern = kp + pS + vec2<f32>(fw_case[i], fw_case[i + 1u]);
   let dz = -divEta;
   let dd = curlEta - consts[NLAT + c].x * bern;
-  let dp = -fw_case[SF] * dS - divPhi;
+  let dp = latent_add(-fw_case[SF] * dS - divPhi, i);
   if (KEEP) {
     let b = DBG + STAGE * 7u * SF + i;
     fw_work[b] = divEta.x;           fw_work[b + 1u] = divEta.y;
@@ -311,4 +328,35 @@ fn write_out(@builtin(global_invocation_id) gid: vec3<u32>) {
   wo_bufs[NG + k] = pw_grid[k];
   wo_bufs[2u * NG + k] = pw_grid[NG + k];
   wo_bufs[3u * NG + k] = pw_grid[2u * NG + k];
+}
+
+// ---------------------------------------------------------------- latent-heating source (T8d)
+// src_pw: tracer precipitation rate P (grid, slider time unit) -> FFT input field 0 = prm.src * P.
+// dispatch ceil(NG/256). Writes ic_out (= gridP scratch, overwritten by the next pointwise pass).
+@group(0) @binding(19) var<storage, read> sp_precip : array<f32>;
+@compute @workgroup_size(256)
+fn src_pw(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let k = gid.x;
+  if (k >= NG) { return; }
+  ic_out[k] = prm.src * sp_precip[k];
+}
+
+// src_leg: scalar analysis of FFT field 0 -> case buffer [SRC + 2c], (0,0) coefficient dropped.
+// dispatch ceil(NTRI/64), one thread per coefficient (same sum as ic_leg's Phi analysis).
+@compute @workgroup_size(64)
+fn src_leg(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= NTRI) { return; }
+  let m = coef_m(gid.x);
+  let off = spec_offset(m);
+  let k = gid.x - off;
+  let nl = TRUNC - m + 1u;
+  let base = NLAT * off + k;
+  var fp = vec2<f32>(0.0);
+  for (var j = 0u; j < NLAT; j++) {
+    let o = 2u * (j * NBINS + m);
+    fp += (tab[base + j * nl].x * consts[j].x) * vec2<f32>(fw_spec[o], fw_spec[o + 1u]);
+  }
+  if (gid.x == 0u) { fp = vec2<f32>(0.0); }
+  let i = SRC + 2u * gid.x;
+  in_case[i] = fp.x; in_case[i + 1u] = fp.y;
 }

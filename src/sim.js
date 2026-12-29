@@ -26,6 +26,10 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   let k_prec = 2.0;
   let q_sat  = 1.0;
   let massFixer = true; // global moisture mass fixer on the advection step
+  // Latent heating (T8d): depth added to the active layer per unit q precipitated, as the mean-free
+  // source dh1/dt += lambda (P - mean P) (flat, model h units) / dPhi'/dt += g lambda (P - mean P)
+  // (sphere, metres; P per second). Units differ per geometry, so it is reset to 0 on geometry switch.
+  let lambda = 0;
 
   // ── Per-geometry resources (rebuilt by setGeometry) ──────────────────────
   let geometry, nx, ny, swe, params, tracer, renderer, scheme, schemeName;
@@ -33,9 +37,20 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   function makeScheme(name) {
     const factory = geometry.schemes[name];
     if (!factory) throw new Error(`scheme '${name}' not available for geometry '${geometry.id}'`);
-    return factory(device, {
+    // precip / diag / precipRateScale: the tracer's precipitation rate (slider time unit), its diag
+    // (diag[3] = mean P) and the rate unit in 1/s, for the latent-heating source (T8d).
+    const s = factory(device, {
       bufs: swe.bufs, paramsBuf: params.buf, metricBuf: geometry.metricBuf, nx, ny,
+      precip: tracer.precip, diag: tracer.diag, precipRateScale: geometry.tracer?.rateScale ?? 1,
     });
+    s.setLambda?.(lambda); // schemes with their own uniforms (spectral-swe); flat ones read Params.lambda
+    return s;
+  }
+
+  // The tracer computes mean(P) (diag[3]) only for schemes that read it (flat LF/RK4: needsPrecipMean)
+  // and only while lambda != 0 (it costs a single-workgroup reduction per step).
+  function syncLatent() {
+    tracer.setMeanNeeded(lambda !== 0 && !!scheme.needsPrecipMean);
   }
 
   function build(id, wantedScheme) {
@@ -52,6 +67,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     gain = defaultGainFor(mode); // display default per geometry (and display mode)
     schemeName = wantedScheme && geometry.schemes[wantedScheme] ? wantedScheme : geometry.defaultScheme;
     scheme = makeScheme(schemeName);
+    syncLatent();
   }
 
   // Default display gain for a display mode: geometry.defaultGainFor(mode) if it has one (per mode, and on
@@ -75,7 +91,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
 
   // ── Tick / render ─────────────────────────────────────────────────────────
   function stageParams() {
-    params.set({ step, f, H, nu4, A_eq, tau, beta, gain, mode, H2, g_prime, layerMode,
+    params.set({ step, f, H, nu4, A_eq, tau, beta, gain, mode, H2, g_prime, layerMode, lambda,
                  q_sat: q_sat * Math.exp(GAMMA) }); // display scale = q_sat at the equator (render shaders normalise q by it)
     if (geometry.paramOverrides) params.set(geometry.paramOverrides());
     params.upload();
@@ -148,6 +164,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     scheme = makeScheme(name);
     schemeName = name;
     scheme.setCur(prevCur);
+    syncLatent();
   }
 
   // Geometry switch = full reset: grid shapes differ, so all state is rebuilt.
@@ -159,6 +176,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     const wanted = schemeName;
     teardown();
     step = 0;
+    lambda = 0; // per-geometry units (model h vs metres): never carry a value across
     build(id, wanted);
     return schemeName;
   }
@@ -189,6 +207,8 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     setMassFixer(v)  { massFixer = !!v; uploadTracerParams(); },
     setKPrec(v)      { k_prec = v; uploadTracerParams(); },
     setQSat(v)       { q_sat  = v; uploadTracerParams(); },
+    // Latent heating lambda (T8d): flat via Params (next tick), sphere via the scheme's own uniform.
+    setLambda(v)     { lambda = v; scheme.setLambda?.(v); syncLatent(); },
     get step()       { return step; },
     get simTime()    { return step * geometry.dt; },
     get f()          { return f; },
@@ -207,5 +227,6 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     get tracer()     { return tracer; },
     get k_prec()     { return k_prec; },
     get q_sat()      { return q_sat; },
+    get lambda()     { return lambda; },
   };
 }

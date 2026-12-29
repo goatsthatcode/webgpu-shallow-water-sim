@@ -49,3 +49,4 @@ Dependencies: T1 -> T2 -> T3 -> T7. T4, T5 are independent (new files only) and 
 ## Known limitations / backlog
 
 - Tracer physics and advection accuracy improvements are deferred: see "Deferred" in `docs/SPEC-T8-tracers.md`.
+- [ ] **T14 — Investigate flat default grid-scale growth.** T8d's agent observed (pre-existing, identical on committed code) that the default flat setup (Lax-Friedrichs, two layers, lambda = 0, moisture on) grows a grid-scale h1 mode from about step 14000, reaching +/-143 by step 20000 while max|u| stays ~0.11. Find the cause (LF checkerboard/odd-even decoupling? relaxation term? two-layer coupling?) and fix or document; must keep the flat snapshot unchanged unless the fix is intentional (then re-baseline with a justified diff).

@@ -5,6 +5,8 @@
 //
 // createSpectralSWE(device, ctx) -> { tick(encoder, substeps), readBuf, setCur(c), destroy(), ... }
 //   ctx: { bufs, nx, ny }  (as passed by sim.js; paramsBuf/metricBuf are ignored) plus optional
+//        precip (tracer precipitation-rate grid buffer, NG f32; latent heating; a zero dummy if absent),
+//        precipRateScale (1/s per unit of the precip rate's time unit; default 1, sphere tracer 1/3600),
 //        T (default floor((nx-1)/3)), dt (s, default 600), a, g (default SPHERE_EARTH),
 //        filter ({K, p} | null; default K = 1/(3 h), p = 4, same as the T7a CPU solver).
 //   nx = nlon (power of two), ny = nlat (Gaussian rows, j = 0 southernmost).
@@ -23,6 +25,12 @@
 //   not call setCur after building a scheme). PhiBar = area mean of g (h - h_s) (computed on the GPU).
 // refreshCoriolis(): re-read f (block 5) into the scheme's cached copy without touching the state
 //   (f is cached at setCur(0); rewriting block 5 alone has no effect until this is called).
+// setLambda(lambda): latent heating (T8d), lambda = metres of depth per unit q precipitated. While
+//   lambda != 0 each step first analyses g lambda precipRateScale P (P = ctx.precip, the tracer's
+//   rate from the previous tracer step) with the (0,0) coefficient dropped and adds it to d Phi'/dt in
+//   all 4 stages: d Phi'/dt += g lambda (P/s - area mean). Phi'_00 (mass) is unaffected. lambda = 0
+//   records no extra dispatches and uses the unmodified T7b fwd_tend pipelines (override LATENT = false),
+//   so results are bit-identical; the LATENT pipelines are compiled on the first lambda != 0.
 // setCur(1): ignored (there is no second buffer; sim.setScheme passes the previous scheme's readBuf,
 //   which is always 0 on the sphere).
 //
@@ -92,7 +100,7 @@ export function createSpectralSWE(device, ctx) {
     consts: mkBuf('consts', consts.length, consts),
     state: mkBuf('state', 3 * SF),           // s_n  [zeta | delta | phi']
     work: mkBuf('work', 3 * SLOT + 4 * 7 * SF), // [stage A | stage B | acc | debug intermediates]
-    cas: mkBuf('case', SF + 4),              // [Phi_s spectral (T-truncated g h_s) | PhiBar]
+    cas: mkBuf('case', 2 * SF + 4),          // [Phi_s spectral (T-truncated g h_s) | PhiBar, 3 pad | latent source spectral]
     phisGrid: mkBuf('phisGrid', NG),         // synthesis of Phi_s
     fgrid: mkBuf('fgrid', NG),
     specIn: mkBuf('specIn', 4 * FSPEC),      // FFT spectra of u, v, zeta, phi' (bins > T stay zero)
@@ -104,6 +112,9 @@ export function createSpectralSWE(device, ctx) {
   const prm = device.createBuffer({ label: 'sswe-prm', size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   device.queue.writeBuffer(prm, 0, new Float32Array([dt, g, 0, 0]));
   owned.push(prm);
+  const precipBuf = ctx.precip ?? mkBuf('precip-dummy', NG);
+  const precipRateScale = ctx.precipRateScale ?? 1;
+  let lambda = 0;
 
   // ---------------------------------------------------------------- pipelines + bind groups
   const module = device.createShaderModule({
@@ -132,12 +143,19 @@ export function createSpectralSWE(device, ctx) {
     icPw: disp(pIcPw, { 2: prm, 12: bufs[0], 13: B.gridP, 14: B.fgrid }, gridWG),
     icFft: fft.record('forward', B.gridP, B.specOut, 4 * nlat),
     icLeg: disp(pIcLeg, { 0: B.tab, 1: B.consts, 8: B.specOut, 15: B.state, 16: B.cas }, ...specWG),
+    // latent-heating source (T8d): P -> gridP field 0 -> FFT -> case buffer [SRC..] (storage bindings: 2 / 4)
+    srcPw: disp(pipe('src_pw'), { 2: prm, 19: precipBuf, 13: B.gridP }, gridWG),
+    srcFft: fft.record('forward', B.gridP, B.specOut, nlat),
+    srcLeg: disp(pipe('src_leg'), { 0: B.tab, 1: B.consts, 8: B.specOut, 16: B.cas }, ...specWG),
   };
-  const mkFwd = (keep) => [0, 1, 2, 3].map((s) => disp(pipe('fwd_tend', { STAGE: s, KEEP: keep ? 1 : 0 }), {
+  const srcList = [D.srcPw, D.srcFft, D.srcLeg]; // prepended to each step while lambda != 0
+  const mkFwd = (keep, latent = false) => [0, 1, 2, 3].map((s) => disp(pipe('fwd_tend', { STAGE: s, KEEP: keep ? 1 : 0, LATENT: latent ? 1 : 0 }), {
     0: B.tab, 1: B.consts, 2: prm, 8: B.specOut, 9: B.state, 10: B.work, 11: B.cas,
   }, Math.ceil(ntri / 16))); // 16 coefficients per workgroup (JSPLIT = 4 in swe-sphere.wgsl)
   const fwd = mkFwd(false);
-  let fwdKeep = null; // built lazily (debug only)
+  // fwd_tend variants: [keep][latent]; lambda = 0 uses the plain T7b pipelines, the others are built lazily
+  const fwdVar = [[fwd, null], [null, null]];
+  const getFwd = (keep, latent) => (fwdVar[+keep][+latent] ??= mkFwd(keep, latent));
 
   // One RK4 step. Precondition: gridG = synthesis of state (kept by the previous step / init).
   const stepList = (F) => [
@@ -148,6 +166,9 @@ export function createSpectralSWE(device, ctx) {
     D.invS, D.fftI,                           // synthesis of s_{n+1}: output + next step's k1 grid
   ];
   const prodStep = stepList(fwd);
+  let prodStepSrc = null; // [...srcList, ...stepList(latent fwd_tend)], built on the first lambda != 0
+  const latentOn = () => lambda !== 0;
+  const prodList = () => (latentOn() ? (prodStepSrc ??= [...srcList, ...stepList(getFwd(false, true))]) : prodStep);
 
   function encodeList(encoder, list, label) {
     const pass = encoder.beginComputePass({ label });
@@ -186,10 +207,11 @@ export function createSpectralSWE(device, ctx) {
     },
     // one tendency evaluation of state (= RK4 stage 1); keep: intermediates -> work[dbg + 0..7*SF)
     encodeStage0(encoder, keep = true) {
-      encodeList(encoder, [D.pw, D.fftF, (keep ? (fwdKeep ??= mkFwd(true)) : fwd)[0]], 'sswe-stage0');
+      const F = getFwd(keep, latentOn());
+      encodeList(encoder, [...(latentOn() ? srcList : []), D.pw, D.fftF, F[0]], 'sswe-stage0');
     },
     encodeStep(encoder, keep = true) {
-      encodeList(encoder, stepList(keep ? (fwdKeep ??= mkFwd(true)) : fwd), 'sswe-step');
+      encodeList(encoder, [...(latentOn() ? srcList : []), ...stepList(getFwd(keep, latentOn()))], 'sswe-step');
     },
     encodeOutput(encoder) { encodeList(encoder, [D.out], 'sswe-out'); },
   };
@@ -197,11 +219,18 @@ export function createSpectralSWE(device, ctx) {
   return {
     tick(encoder, substeps = 1) {
       const pass = encoder.beginComputePass({ label: 'spectral-swe' });
-      for (let s = 0; s < substeps; s++) for (const d of prodStep) d(pass);
+      const list = prodList();
+      for (let s = 0; s < substeps; s++) for (const d of list) d(pass);
       D.out(pass);
       pass.end();
     },
     get readBuf() { return 0; },
+    // Latent heating (see header). Takes effect from the next recorded step.
+    setLambda(v) {
+      lambda = v;
+      device.queue.writeBuffer(prm, 8, new Float32Array([g * v * precipRateScale]));
+    },
+    get lambda() { return lambda; },
     // The scheme caches f in its own grid buffer (copied from bufs[0] block 5 only at setCur(0)).
     // Call after rewriting block 5 to change f mid-run without resetting the state. ic_pw also
     // writes gridP, which is scratch (rewritten by the first pointwise pass of every step).
@@ -216,7 +245,8 @@ export function createSpectralSWE(device, ctx) {
       if (c === 0) init();
     },
     destroy() { for (const b of owned) b.destroy(); fft.destroy(); },
-    dispatchesPerStep: prodStep.length, dispatchesPerTick: (substeps = 1) => substeps * prodStep.length + 1,
+    get dispatchesPerStep() { return prodList().length; },
+    dispatchesPerTick(substeps = 1) { return substeps * this.dispatchesPerStep + 1; },
     T, dt, debug,
   };
 }

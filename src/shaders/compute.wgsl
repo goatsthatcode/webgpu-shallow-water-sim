@@ -7,10 +7,17 @@
 // explicit ν₄ is NOT applied (would push |G|>1 at Nyquist → blowup).
 //
 // Stability limit: c_bt·dt·(1/dx+1/dy) ≤ 1  where  c_bt = √(H+H2).
+//
+// Latent heating (T8d, docs/SPEC-T8-tracers.md decision 4): h1 += dt·λ·(P − mean P), with P the
+// tracer's precipitation rate (q per model time unit) from the previous tracer step and mean P its
+// global mean (tracer-post.wgsl cs_pmean_part/_final -> pdiag[3]). Pure redistribution: sum over cells ≈ 0 (f32).
+// Added as a separate final term so that λ = 0 leaves h1 bit-identical (x + 0·finite = x).
 
 @group(0) @binding(0) var<uniform>             params: Params;
 @group(0) @binding(1) var<storage, read>       src:    array<f32>;
 @group(0) @binding(2) var<storage, read_write> dst:    array<f32>;
+@group(0) @binding(3) var<storage, read>       precip: array<f32>;  // tracer precipitation rate (lagged)
+@group(0) @binding(4) var<storage, read>       pdiag:  array<f32>;  // tracer diag; [3] = mean precip
 
 const g:  f32 = 1.0;
 const PI: f32 = 3.14159265358979;
@@ -74,9 +81,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
   let dh1_relax = select(0.0, -(h1_c - h1_eq) / params.tau, params.tau > 0.0);
 
   // ── Layer 1 ────────────────────────────────────────────────────────────
-  dst[h1o + j*nx + i] = h1_avg
-                       - params.H * c * ((u1_r - u1_l) + (v1_u - v1_d))
-                       + params.dt * dh1_relax;
+  let h1_new = h1_avg
+               - params.H * c * ((u1_r - u1_l) + (v1_u - v1_d))
+               + params.dt * dh1_relax;
+  dst[h1o + j*nx + i] = h1_new + params.dt * params.lambda * (precip[j*nx + i] - pdiag[3]);
   dst[u1o + j*nx + i] = u1_avg
                        - g * c * ((h1_r + h2_r) - (h1_l + h2_l))
                        + params.dt * f_eff * v1_c;

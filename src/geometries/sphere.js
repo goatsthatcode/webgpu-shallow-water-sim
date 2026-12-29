@@ -36,6 +36,7 @@ const DEFAULT_GAIN = { bump: 25, ws2: 5, 'ws2-tilt': 5, ws5: 5 };
 //                       sliders (H -> mean depth) and drives geometry-only ones (omega-slider);
 //                       sim.setGeometryParam(id, v) calls set(v) then scheme.refreshCoriolis?.()
 //   defaultGainFor(mode) / moistureUnit / presets   per-mode default gain, rate unit text, preset list (see flat.js)
+//   latentHeating       { max, step, unit, digits } range of the latent-heating slider (lambda, T8d)
 //   displayModes        [{value, text}] display options valid here (render-sphere.wgsl modes)
 //   testCases/testCase/setTestCase(id)   IC selector (sim.setTestCase resets)
 //   paramOverrides()    extra Params values written every tick (h_ref = area-mean h of the IC, m)
@@ -81,6 +82,11 @@ export function createSphereGeometry(device) {
     // precip) use the shared normalisation (gain 5 = full range, see render-sphere.wgsl).
     defaultGainFor(mode) { return mode >= 6 ? 5 : (DEFAULT_GAIN[testCase] ?? 5); },
     moistureUnit: 'per model hour', // k_evap / k_prec labels (rateScale 1/3600)
+    // Latent-heating slider (T8d): lambda in metres of depth per unit q precipitated. WS5 30-day runs
+    // (k_evap 0.01): NaN by day 30 at 4000 m (day 24 at 5000), 3000 m survives 30 days with the layer
+    // nearly emptied (h_min 350 m); the slider max is half of 3000. Above ~1000 m the moist feedback keeps
+    // growing beyond 30 days (1000 m: max|u| 58 -> 127 m/s from day 30 to 60), so watch long runs.
+    latentHeating: { max: 1500, step: 50, unit: 'm per unit q', digits: 0 },
     presets: [], // none yet (WS5 with moisture is already lively); same schema as flat.js PRESETS
     metricBuf,
     schemes: {
