@@ -1,0 +1,194 @@
+// Shared display code for the sphere geometry's views (T10): concatenated (after params.wgsl) in
+// front of render-sphere.wgsl (equirectangular map) and render-globe.wgsl (ray-cast globe), see
+// src/geometries/sphere.js. Holds the bindings, colormap, scales, per-mode value computation,
+// the field sampler (nearest / bilinear on the Gaussian grid) and the graticule helpers, so both
+// views show exactly the same numbers.
+//
+// Bindings (src/render.js): 0 = Params, 1 = state buffer (6 blocks), 2 = tracer q (nlat*nlon, same
+// row-major layout, written by src/shaders/tracer-sphere.wgsl), 3 = precip, 4 = accumulated precip,
+// 5 = View uniform (camera + flags, see struct View), 6 = metric buffer (vec4 per row, .z = cos(phi_j);
+// gives the true Gaussian latitudes).
+//
+// State layout read here (written by src/schemes/spectral-swe.js after every tick), blocks of
+// width*height f32 (width = nlon, height = nlat), row-major [j*nlon + i], j = 0 SOUTHERNMOST,
+// column i at longitude 2 pi i / nlon:
+//   block 0 = h (m, free surface), block 3 = zeta (1/s).
+//
+// Display modes (Params.mode):
+//   0 — h anomaly:  (h − h_ref)   / H_SCALE   · gain/5     h_ref = Params.h_ref = area-mean h of the IC (m)
+//   1 — vorticity:  zeta          / ZETA_SCALE · gain/5
+//   2 — raw h:      h             / H_RAW      · gain/5    (no reference subtracted)
+//   6 — tracer q:   2·(q / q_sat)·gain/5 − 1                (q = 0 dry -> −1 indigo; at the default
+//                   gain 5, q = q_sat/2 -> 0 and q >= q_sat -> +1 seafoam; a higher gain stretches
+//                   the low-moisture range: at gain 25, q = q_sat/5 already saturates). The dry end
+//                   stays at −1 for every gain, so dry air always reads as dry (flat uses the same map).
+//   7 — precipitation rate:  P / (q_sat · P_REF) · gain/5   (0 = dry -> ocean blue, bright where it rains;
+//                   P = Tracer.precip, q per model hour)
+//   8 — accumulated precip:  A / (q_sat · ACC_REF) · gain/5  (A = precipitated q since reset)
+// q_sat = Params.q_sat = equatorial saturation humidity (sim.js). Modes 6-8 share constants and gain
+// semantics with render.wgsl (flat).
+// The colormap saturates at |value| = 1. Scales are FIXED physical constants (not per case) and
+// gain is normalised to GAIN_REF = 5 (geometry.defaultGain is 5 for WS2/WS5 and 25 for the bump,
+// whose anomaly decays to tens of metres), so gain 5 shows a colour range of
+// ±H_SCALE metres / ±ZETA_SCALE per second regardless of the test case. Tuned on Williamson 5.
+//
+// Sampling (sample_raw): the display value is computed from ONE raw field value per pixel
+// (raw_at: h, zeta, q, P or A depending on the mode), then mapped (raw_val) and coloured. Two paths:
+//  - nearest (View.misc.x = 0): the original map lookup. The grid rows are Gaussian latitudes, not
+//    equally spaced; we treat them as uniform in phi and pick
+//    j = clamp(round(((phi + pi/2)/pi)·nlat − 0.5), 0, nlat−1), i = floor(u·nlon). A pixel can show a
+//    neighbouring row's value near a row boundary (display error only) and columns are drawn half a cell
+//    east of their true longitude (cell i spans [i, i+1)/nlon).
+//  - bilinear (View.misc.x = 1): interpolation of the RAW field between the 4 surrounding nodes at their
+//    true positions: longitude i·2pi/nlon with wrap, latitude from a binary search over the true
+//    Gaussian latitudes (rebuilt from metric[j].z, row order south -> north). Beyond the outermost rows
+//    (|phi| > ~88 deg at T42) the value is blended linearly toward the longitudinal MEAN of the outer row
+//    at the pole itself, so all meridians converge to one value: no pole pinch or star. (The mean is
+//    an nlon-long loop, run only by pixels inside the cap.)
+
+@group(0) @binding(0) var<uniform>        params: Params;
+@group(0) @binding(1) var<storage, read>  field:  array<f32>;
+@group(0) @binding(2) var<storage, read>  tracer: array<f32>;
+@group(0) @binding(3) var<storage, read>  precip: array<f32>;
+@group(0) @binding(4) var<storage, read>  accum:  array<f32>;
+@group(0) @binding(5) var<uniform>        view:   View;
+@group(0) @binding(6) var<storage, read>  metric: array<vec4f>;
+
+// Camera + flags (src/camera.js writes it; 4 x vec4f). The map view only reads misc.x / misc.y.
+//   right.xyz, up.xyz, fwd.xyz : camera basis in world coordinates (x toward lon 0, y toward lon 90E, z north)
+//   up.w   : tan(fov/2) (vertical)       fwd.w  : camera distance from the centre (sphere radius = 1)
+//   misc.x : 1 = bilinear sampling       misc.y : graticule opacity       misc.z : canvas aspect (w/h)
+struct View {
+  right: vec4f,
+  up:    vec4f,
+  fwd:   vec4f,
+  misc:  vec4f,
+}
+
+const PI: f32 = 3.14159265358979;
+const H_SCALE: f32    = 700.0;   // m: colour saturation of the h anomaly at gain 5
+const ZETA_SCALE: f32 = 3.0e-5;  // 1/s: colour saturation of vorticity at gain 5 (WS2/WS5 |zeta| ~ 1e-5)
+const H_RAW: f32      = 6000.0;  // m: raw h of this value maps to colour 1 at gain 5
+const GAIN_REF: f32   = 5.0;     // UI default gain
+const P_REF: f32      = 0.006;   // keep in sync with render.wgsl
+const ACC_REF: f32    = 2.0;
+
+struct VertOut {
+  @builtin(position) pos: vec4f,
+  @location(0)       uv:  vec2f,
+}
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32) -> VertOut {
+  var corners = array<vec2f, 6>(
+    vec2f(-1.0, -1.0), vec2f( 1.0, -1.0), vec2f(-1.0,  1.0),
+    vec2f(-1.0,  1.0), vec2f( 1.0, -1.0), vec2f( 1.0,  1.0),
+  );
+  let p = corners[vi];
+  var out: VertOut;
+  out.pos = vec4f(p, 0.0, 1.0);
+  out.uv  = vec2f((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
+  return out;
+}
+
+// Same palette as render.wgsl.
+fn colormap(t: f32) -> vec3f {
+  let trough = vec3f(0.08, 0.02, 0.35);
+  let base   = vec3f(0.03, 0.18, 0.42);
+  let crest  = vec3f(0.72, 0.96, 0.98);
+  if (t < 0.0) { return mix(base, trough, clamp(-t, 0.0, 1.0)); }
+  return mix(base, crest, clamp(t, 0.0, 1.0));
+}
+
+// Raw field value of the active mode at grid index k (row-major, j = 0 south).
+fn raw_at(k: u32) -> f32 {
+  let n = params.width * params.height;
+  if params.mode == 1u { return field[3u * n + k]; }
+  if params.mode == 6u { return tracer[k]; }
+  if params.mode == 7u { return precip[k]; }
+  if params.mode == 8u { return accum[k]; }
+  return field[k]; // modes 0 and 2 (and any other)
+}
+
+// Raw value -> colour-map argument (before clamping to [-1, 1]).
+fn raw_val(raw: f32) -> f32 {
+  let g = params.gain / GAIN_REF;
+  if params.mode == 1u {
+    return raw / ZETA_SCALE * g;
+  } else if params.mode == 2u {
+    return raw / H_RAW * g;
+  } else if params.mode == 6u {
+    return 2.0 * raw / max(params.q_sat, 0.001) * g - 1.0;
+  } else if params.mode == 7u {
+    return max(raw, 0.0) / (P_REF * max(params.q_sat, 0.001)) * g;
+  } else if params.mode == 8u {
+    return raw / (ACC_REF * max(params.q_sat, 0.001)) * g;
+  }
+  return (raw - params.h_ref) / H_SCALE * g;
+}
+
+fn display_color(raw: f32) -> vec3f {
+  return colormap(clamp(raw_val(raw), -1.0, 1.0));
+}
+
+// True latitude (radians) of Gaussian row j, from the metric buffer (cos(phi_j), south rows first).
+fn row_lat(j: u32) -> f32 {
+  let c = metric[j].z;
+  let s = sqrt(max(1.0 - c * c, 0.0));
+  return atan2(select(s, -s, j < params.height / 2u), c);
+}
+
+// Raw value on row j at fractional column x in [0, nlon) (linear in longitude, wraps).
+fn ring_at(j: u32, x: f32) -> f32 {
+  let nlon = params.width;
+  let x0 = floor(x);
+  let fx = x - x0;
+  let i0 = u32(x0) % nlon;
+  let i1 = (i0 + 1u) % nlon;
+  return mix(raw_at(j * nlon + i0), raw_at(j * nlon + i1), fx);
+}
+
+fn ring_mean(j: u32) -> f32 {
+  let nlon = params.width;
+  var s = 0.0;
+  for (var i = 0u; i < nlon; i++) { s += raw_at(j * nlon + i); }
+  return s / f32(nlon);
+}
+
+// Raw field value at longitude fraction u (u = lon / 2 pi, any real; wraps) and latitude phi (radians).
+fn sample_raw(u: f32, phi: f32) -> f32 {
+  let nlon = params.width;
+  let nlat = params.height;
+  if (view.misc.x < 0.5) {
+    let i  = min(u32(clamp(u, 0.0, 1.0) * f32(nlon)), nlon - 1u);
+    let jf = clamp(round(((phi + 0.5 * PI) / PI) * f32(nlat) - 0.5), 0.0, f32(nlat - 1u));
+    return raw_at(u32(jf) * nlon + i);
+  }
+  let x    = fract(u) * f32(nlon);
+  let last = nlat - 1u;
+  let latS = row_lat(0u);
+  let latN = row_lat(last);
+  if (phi <= latS) { // south cap: outer row -> its mean at the pole
+    let t = clamp((latS - phi) / (latS + 0.5 * PI), 0.0, 1.0);
+    return mix(ring_at(0u, x), ring_mean(0u), t);
+  }
+  if (phi >= latN) { // north cap
+    let t = clamp((phi - latN) / (0.5 * PI - latN), 0.0, 1.0);
+    return mix(ring_at(last, x), ring_mean(last), t);
+  }
+  var lo = 0u;
+  var hi = last;
+  while (hi - lo > 1u) {
+    let mid = (lo + hi) / 2u;
+    if (row_lat(mid) <= phi) { lo = mid; } else { hi = mid; }
+  }
+  let l0 = row_lat(lo);
+  let fy = (phi - l0) / (row_lat(hi) - l0);
+  return mix(ring_at(lo, x), ring_at(hi, x), fy);
+}
+
+// Graticule line coverage for a distance d (degrees) to the nearest line, px = degrees per pixel.
+// Map: hard 1.2 px wide line (unchanged since T7c).
+fn grid_line(d: f32, px: f32) -> bool { return d < 0.6 * px; }
+// Globe: antialiased line, ~1.2 px wide, coverage in 0..1.
+fn grid_line_aa(d: f32, px: f32) -> f32 { return clamp(0.5 + (0.6 * px - d) / max(px, 1e-6), 0.0, 1.0); }

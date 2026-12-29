@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>WebGPU Shallow Water</title>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -10,7 +11,9 @@
       display: flex; flex-direction: column; align-items: center; justify-content: center;
       min-height: 100vh; font-family: monospace; color: #aaa; gap: 8px; padding: 16px 0;
     }
-    canvas { display: block; border: 1px solid #222; }
+    canvas { display: block; border: 1px solid #222; max-width: 100%; height: auto; }
+    canvas.camera-view { cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
+    canvas.camera-view:active { cursor: grabbing; }
     #status { font-size: 12px; color: #555; }
 
     .controls-row {
@@ -119,6 +122,11 @@
 
   <!-- Row 3: display -->
   <div class="controls-row">
+    <label id="view-label" style="display:none" title="Sphere only. map: equirectangular projection; globe: 3D globe (drag to rotate, wheel or pinch to zoom, double-click / double-tap to reset). Same data, display modes and gain; the simulation keeps running.">
+      view
+      <select id="view-select"></select>
+    </label>
+    <span class="dim" id="view-sep" style="display:none">|</span>
     <label>
       display
       <select id="display-select">
@@ -138,6 +146,13 @@
       gain
       <input type="range" id="gain-slider" min="1" max="40" step="1" value="5" style="width:110px">
       <span class="val" id="gain-val">5</span>
+    </label>
+    <span class="dim" id="smooth-sep" style="display:none">|</span>
+    <label id="smooth-label" style="display:none" title="Bilinear interpolation of the raw fields between grid points (removes the blocky look; the map's default is off, the globe's on).">
+      <input type="checkbox" id="smooth-check"> smooth
+    </label>
+    <label id="rotate-label" style="display:none" title="Slowly spin the globe (8 degrees per second).">
+      <input type="checkbox" id="rotate-check"> auto-rotate
     </label>
   </div>
 

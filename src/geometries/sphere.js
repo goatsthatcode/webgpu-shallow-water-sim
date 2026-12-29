@@ -1,4 +1,6 @@
+import sphereDisplayWGSL from '../shaders/sphere-display.wgsl?raw';
 import renderSphereWGSL from '../shaders/render-sphere.wgsl?raw';
+import renderGlobeWGSL from '../shaders/render-globe.wgsl?raw';
 import tracerSphereWGSL from '../shaders/tracer-sphere.wgsl?raw';
 import { sphereGrid } from '../tracer-sl-cpu.js';
 import { sphereRows, rowInfoF32 } from '../tracer-physics.js';
@@ -41,7 +43,12 @@ const DEFAULT_GAIN = { bump: 25, ws2: 5, 'ws2-tilt': 5, ws5: 5 };
 //   testCases/testCase/setTestCase(id)   IC selector (sim.setTestCase resets)
 //   paramOverrides()    extra Params values written every tick (h_ref = area-mean h of the IC, m)
 //   formatTime(t) / statusInfo()   UI text (time in model days)
-//   aspect              canvas width/height (equirectangular map is 2:1)
+//   aspect              canvas width/height of the map view (equirectangular map is 2:1)
+//   views / defaultView [{ id, label, wgsl, aspect, smooth, camera }]: selectable renderers (T10). `wgsl` is
+//                       the full shader (shared sphere-display.wgsl + view code; src/render.js adds Params),
+//                       `aspect` the canvas shape, `smooth` the default for bilinear sampling, `camera` true
+//                       if the view is driven by the orbit camera (pointer controls, auto-rotate). Geometries
+//                       without `views` (flat) get no view control and use renderConfig only.
 //
 // metricBuf layout (same as flat: 4 f32 per row j, j = 0 southernmost Gaussian row):
 //   (dx_eff, dy_eff, cosphi, f_row) = (a cos(phi_j) 2 pi / nlon, a pi / nlat (mean spacing; Gaussian
@@ -93,7 +100,12 @@ export function createSphereGeometry(device) {
       'spectral-swe': (d, ctx) => createSpectralSWE(d, { ...ctx, T, dt: DT }),
     },
     defaultScheme: 'spectral-swe',
-    renderConfig: { wgsl: renderSphereWGSL },
+    renderConfig: { wgsl: sphereDisplayWGSL + renderSphereWGSL },
+    views: [
+      { id: 'map',   label: 'map',   aspect: 2, smooth: false, camera: false, wgsl: sphereDisplayWGSL + renderSphereWGSL },
+      { id: 'globe', label: 'globe', aspect: 1, smooth: true,  camera: true,  wgsl: sphereDisplayWGSL + renderGlobeWGSL },
+    ],
+    defaultView: 'globe',
     // Flat-model parameters that have no meaning here are hidden, not greyed out. The moisture
     // sliders apply (T8b: q_sat(T) evaporation / RH_crit precipitation as on flat, rates per model hour).
     // Possible later mappings: nu4 <-> spectral filter strength (K, p), scheme select once a

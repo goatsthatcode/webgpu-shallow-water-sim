@@ -1,5 +1,6 @@
 import { createSimulation } from './sim.js';
 import { geometries }       from './geometries/index.js';
+import { attachCameraControls } from './camera-controls.js';
 
 const status      = document.getElementById('status');
 const pauseBtn    = document.getElementById('pause-btn');
@@ -39,6 +40,14 @@ const caseLabel     = document.getElementById('case-label');
 const caseSep       = document.getElementById('case-sep');
 const canvasEl      = document.getElementById('canvas');
 const CANVAS_W      = canvasEl.width;
+const viewSelect    = document.getElementById('view-select');
+const viewLabel     = document.getElementById('view-label');
+const viewSep       = document.getElementById('view-sep');
+const smoothCheck   = document.getElementById('smooth-check');
+const smoothLabel   = document.getElementById('smooth-label');
+const smoothSep     = document.getElementById('smooth-sep');
+const rotateCheck   = document.getElementById('rotate-check');
+const rotateLabel   = document.getElementById('rotate-label');
 
 const omegaSlider = document.getElementById('omega-slider');
 const omegaVal    = document.getElementById('omega-val');
@@ -322,7 +331,25 @@ function applyGeometryUI(sim) {
   syncGain(sim);
   applyHLabels(sim);
   applyHiddenControls(g);
-  canvasEl.height = Math.round(CANVAS_W / (g.aspect ?? 1)); // sphere: 2:1 equirectangular map
+  applyViewUI(sim);
+}
+
+// View control (geometry.views: sphere map / globe): shown only for geometries that provide views.
+// The canvas aspect follows the active view (map 2:1, globe 1:1); the simulation is not touched.
+function applyViewUI(sim) {
+  const views = sim.views;
+  const show = (el, on) => { el.style.display = on ? '' : 'none'; };
+  show(viewLabel, !!views); show(viewSep, !!views);
+  if (views) {
+    while (viewSelect.options.length) viewSelect.remove(0);
+    for (const v of views) viewSelect.add(new Option(v.label, v.id));
+    viewSelect.value = sim.view;
+  }
+  show(smoothLabel, !!views); show(smoothSep, !!views); show(rotateLabel, sim.usesCamera);
+  smoothCheck.checked = sim.smooth;
+  rotateCheck.checked = sim.camera.autoRotate;
+  canvasEl.height = Math.round(CANVAS_W / sim.aspect);
+  canvasEl.classList.toggle('camera-view', sim.usesCamera);
 }
 
 async function main() {
@@ -479,6 +506,14 @@ async function main() {
     sim.setScheme(schemeSelect.value);
   });
 
+  viewSelect.addEventListener('change', () => {
+    sim.setView(viewSelect.value);
+    applyViewUI(sim);
+  });
+  smoothCheck.addEventListener('change', () => sim.setSmooth(smoothCheck.checked));
+  rotateCheck.addEventListener('change', () => { sim.camera.autoRotate = rotateCheck.checked; });
+  attachCameraControls(canvasEl, sim.camera, { isActive: () => sim.usesCamera, onChange: () => { dirty = true; } });
+
   geometrySelect.addEventListener('change', () => {
     sim.setGeometry(geometrySelect.value); // resets state; may fall back to default scheme
     applyGeometryUI(sim);
@@ -529,7 +564,11 @@ async function main() {
   for (const type of ['input', 'change', 'click']) document.addEventListener(type, () => { dirty = true; });
 
   // ── Render loop ──────────────────────────────────────────────────────────
-  function loop() {
+  let lastFrame = performance.now();
+  function loop(now = performance.now()) {
+    const dt = Math.min((now - lastFrame) / 1000, 0.1);
+    lastFrame = now;
+    if (sim.usesCamera && sim.camera.update(dt)) dirty = true; // inertia / auto-rotate redraw while paused
     if (paused && dirty) {
       const encoder = device.createCommandEncoder({ label: 'redraw' });
       sim.redraw(encoder, context.getCurrentTexture().createView());
@@ -544,7 +583,11 @@ async function main() {
     }
     const g = sim.geometry;
     const tText = g.formatTime ? g.formatTime(sim.simTime) : sim.simTime.toFixed(1);
-    const extra = g.statusInfo ? ` | ${g.statusInfo()}` : '';
+    let extra = g.statusInfo ? ` | ${g.statusInfo()}` : '';
+    if (sim.usesCamera) {
+      const c = sim.camera;
+      extra += ` | view ${c.lon.toFixed(0)}°E ${c.lat.toFixed(0)}°N ×${(1 / (c.dist - 1)).toFixed(1)}${c.roll ? ` tilt ${c.roll.toFixed(0)}°` : ''}`;
+    }
     status.textContent = `${gpuLabel} | ${sim.nx}×${sim.ny}${extra} | t = ${tText}`;
     requestAnimationFrame(loop);
   }

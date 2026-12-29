@@ -3,6 +3,7 @@ import { createParams }       from './params.js';
 import { createTracer }       from './tracer-state.js';
 import { createRenderer }     from './render.js';
 import { GAMMA }              from './tracer-physics.js';
+import { createCamera }       from './camera.js';
 
 export function createSimulation(device, canvasFormat, initialScheme, initialGeometry = 'flat') {
   // ── Mutable physics state (survives geometry switches) ───────────────────
@@ -34,6 +35,18 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   // ── Per-geometry resources (rebuilt by setGeometry) ──────────────────────
   let geometry, nx, ny, swe, params, tracer, renderer, scheme, schemeName;
 
+  // View (T10): geometries with `views` (sphere: map / globe) pick one; the camera and the bilinear flag
+  // belong to the sim, so they survive view switches (the renderer is not rebuilt). viewDef is null for
+  // geometries without views (flat).
+  const camera = createCamera();
+  let viewDef = null;
+  let smooth = false;
+  function selectView(id) {
+    viewDef = geometry.views?.find(v => v.id === id) ?? null;
+    smooth = viewDef?.smooth ?? false;
+    if (viewDef) renderer.setView(viewDef.id);
+  }
+
   function makeScheme(name) {
     const factory = geometry.schemes[name];
     if (!factory) throw new Error(`scheme '${name}' not available for geometry '${geometry.id}'`);
@@ -62,6 +75,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     params   = createParams(device, nx, ny, geometry.dt);
     tracer   = createTracer(device, geometry, swe, params, { k_evap, k_prec, q_sat, fixer: massFixer });
     renderer = createRenderer(device, canvasFormat, geometry, swe, tracer, params);
+    selectView(geometry.defaultView ?? geometry.views?.[0].id);
     swe.uploadIC(sigma);
     tracer.reset();
     gain = defaultGainFor(mode); // display default per geometry (and display mode)
@@ -131,7 +145,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   }
 
   function render(encoder, view) {
-    renderer.draw(encoder, view, scheme.readBuf);
+    renderer.draw(encoder, view, scheme.readBuf, viewDef && camera.uniform({ aspect: viewDef.aspect, interp: smooth }));
   }
 
   function reset() {
@@ -158,6 +172,13 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     scheme.refreshCoriolis?.();
   }
 
+  // Switch the sphere's renderer (map / globe) without touching the simulation; resets the bilinear flag
+  // to the view's default. No-op error for geometries without that view.
+  function setView(id) {
+    if (!geometry.views?.some(v => v.id === id)) throw new Error(`geometry '${geometry.id}' has no view '${id}'`);
+    selectView(id);
+  }
+
   function setScheme(name) {
     const prevCur = scheme.readBuf;
     scheme.destroy();
@@ -182,10 +203,19 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   }
 
   return {
-    tick, render, redraw, reset, setScheme, setGeometry, setTestCase, setGeometryParam,
+    tick, render, redraw, reset, setScheme, setGeometry, setTestCase, setGeometryParam, setView,
     get nx() { return nx; },
     get ny() { return ny; },
     get geometry() { return geometry; },
+    get views()    { return geometry.views ?? null; },
+    get view()     { return viewDef?.id ?? null; },
+    get camera()   { return camera; },
+    get usesCamera() { return !!viewDef?.camera; },
+    // Canvas width/height for the active view (geometry.aspect for geometries without views, else 1).
+    get aspect()   { return viewDef?.aspect ?? geometry.aspect ?? 1; },
+    get readBuf()  { return scheme.readBuf; }, // state buffer index the renderer reads (tests)
+    get smooth()   { return smooth; },
+    setSmooth(v)   { smooth = !!v; },
     get scheme()   { return schemeName; },
     get testCase() { return geometry.testCase; },
     setF(v)          { f = v; },
