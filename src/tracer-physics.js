@@ -28,6 +28,21 @@
 export const GAMMA = 1.0;
 export const RH_CRIT = 0.9;
 
+// Coupled temperature proxy (T13c, sphere with radiative forcing): the height field IS the temperature of the
+// single layer, so Tproxy = T_OFFSET + (h - hMean) / (K_COUPLE DeltaH), clamped to +-COUPLE_LIM, replaces the static
+// cos(2 phi). hMean = area-mean h, DeltaH = the forcing's equinox equator-pole contrast (m).
+// K_COUPLE / T_OFFSET (docs/SPEC-T13-forcing.md 'T13c'): at equinox with the defaults the zonal-mean h' is
+// +367 m at the equator and -1733 m at the poles in the spun-up state (day 90; -2241/+643 m for the equilibrium
+// field), i.e. an equator-pole range of 2099 m (2884 m), against the static proxy's range 2 (+1 / -1). With
+// K_COUPLE = 0.4 the range is 1.75 (2.40): within -12% (+20%) of 2. The mean-free h' puts the tropics only at +0.31
+// (the area mean sits close to the broad tropical plateau), which would halve q_sat at the equator against the
+// static profile, so T_OFFSET = 0.6 shifts it: equator +0.91 / pole -0.84 (spun-up), +1.14 / -1.27 (equilibrium).
+export const K_COUPLE = 0.4;
+export const T_OFFSET = 0.6;
+export const COUPLE_LIM = 1.5;
+export const coupledTproxy = (h, hMean, DeltaH, k = K_COUPLE) =>
+  Math.max(-COUPLE_LIM, Math.min(COUPLE_LIM, T_OFFSET + (h - hMean) / (k * Math.max(DeltaH, 1))));
+
 const TAU = 2 * Math.PI;
 export const flatTproxy = (j, ny) => -Math.cos(TAU * j / ny);
 export const sphereTproxy = (phi) => Math.cos(2 * phi);
@@ -59,9 +74,10 @@ export function moistureSources(qa, Tp, { k_evap, k_prec, q_sat }, dtr) {
 
 // Sources + mass fixer applied to an advected field, shared by flatStep and sphereStep.
 //   rows: { w, T } per row; qOld/qAdv: fields before/after advection; opts.sources null = pure advection.
+//   Tcell: optional per-cell temperature proxy (nx*ny, T13c coupling) replacing rows.T[j].
 //   fixer: multiplicative rescale so sum(w q) after advection equals the pre-advection total.
 // Fills diag (if given) with { pre, post, scale, precip (Float64Array, per dtr), evap, precSum, evapSum }.
-export function finishStep(rows, nx, ny, qOld, qAdv, { sources = null, fixer = false, dt = 1, diag = null }) {
+export function finishStep(rows, nx, ny, qOld, qAdv, { sources = null, fixer = false, dt = 1, diag = null, Tcell = null }) {
   let pre = 0, post = 0;
   for (let j = 0; j < ny; j++) {
     let a = 0, b = 0;
@@ -76,7 +92,7 @@ export function finishStep(rows, nx, ny, qOld, qAdv, { sources = null, fixer = f
   for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
     const k = j * nx + i, qa = qAdv[k] * scale;
     if (!sources) { out[k] = qa; continue; }
-    const r = moistureSources(qa, rows.T[j], sources, dtr);
+    const r = moistureSources(qa, Tcell ? Tcell[k] : rows.T[j], sources, dtr);
     out[k] = r.q;
     if (diag) { precip[k] = r.prec / dtr; evapA[k] = r.evap; }
   }

@@ -25,6 +25,9 @@
 //   7 — precipitation rate:  P / (q_sat · P_REF) · gain/5   (0 = dry -> ocean blue, bright where it rains;
 //                   P = Tracer.precip, q per model hour)
 //   8 — accumulated precip:  A / (q_sat · ACC_REF) · gain/5  (A = precipitated q since reset)
+//   9 — wind speed |u|:  sqrt(u^2 + v^2) / WIND_SCALE · gain/5     (T13c; WIND_SCALE = 40 m/s: saturates at gain 5)
+//  10 — zonal wind u:    u / WIND_SCALE · gain/5                     (signed: westerly crest, easterly trough)
+//       (modes 9 and 10 read blocks 1, 2 = u, v of the state buffer; at gain 5 a 28 m/s jet is ~0.7)
 // q_sat = Params.q_sat = equatorial saturation humidity (sim.js). Modes 6-8 share constants and gain
 // semantics with render.wgsl (flat).
 // The colormap saturates at |value| = 1. Scales are FIXED physical constants (not per case) and
@@ -70,6 +73,7 @@ const PI: f32 = 3.14159265358979;
 const H_SCALE: f32    = 700.0;   // m: colour saturation of the h anomaly at gain 5
 const ZETA_SCALE: f32 = 3.0e-5;  // 1/s: colour saturation of vorticity at gain 5 (WS2/WS5 |zeta| ~ 1e-5)
 const H_RAW: f32      = 6000.0;  // m: raw h of this value maps to colour 1 at gain 5
+const WIND_SCALE: f32 = 40.0;    // m/s: wind speed / zonal wind that maps to colour 1 at gain 5
 const GAIN_REF: f32   = 5.0;     // UI default gain
 const P_REF: f32      = 0.006;   // keep in sync with render.wgsl
 const ACC_REF: f32    = 2.0;
@@ -106,6 +110,8 @@ fn raw_at(k: u32, src: u32) -> f32 {
   let n = params.width * params.height;
   if src == 1u { return field[4u * n + k]; } // surface height h_s (terrain overlay)
   if params.mode == 1u { return field[3u * n + k]; }
+  if params.mode == 9u { return length(vec2f(field[n + k], field[2u * n + k])); }
+  if params.mode == 10u { return field[n + k]; }
   if params.mode == 6u { return tracer[k]; }
   if params.mode == 7u { return precip[k]; }
   if params.mode == 8u { return accum[k]; }
@@ -119,6 +125,8 @@ fn raw_val(raw: f32) -> f32 {
     return raw / ZETA_SCALE * g;
   } else if params.mode == 2u {
     return raw / H_RAW * g;
+  } else if params.mode == 9u || params.mode == 10u {
+    return raw / WIND_SCALE * g;
   } else if params.mode == 6u {
     return 2.0 * raw / max(params.q_sat, 0.001) * g - 1.0;
   } else if params.mode == 7u {

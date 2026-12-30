@@ -26,12 +26,15 @@ export const TEST_CASES = [
   { id: 'kelvin',       label: 'equatorial bump (Kelvin wave)' },
   { id: 'galewsky',     label: 'Galewsky jet (barotropic instability)' },
   { id: 'galewsky-sym', label: 'Galewsky jets, both hemispheres' },
+  { id: 'rest',         label: 'rest (uniform depth; for radiative forcing)' },
 ];
 
 // Gaussian bump parameters (case 'bump'): resting rotating sphere, mean depth as WS5.
 const BUMP = { H0: 5960, amp: 300, lon: Math.PI, lat: Math.PI / 6, radiusPerSigma: 2 /* rad per unit sigma */ };
 // Resting depth (m) of the cases whose depth is a UI parameter (the sphere's H slider), defaults.
-export const CASE_DEPTH = { bump: BUMP.H0, kelvin: 500 };
+// 'rest' (T13c): uniform depth, no flow, no terrain, rotating sphere: the starting point for the radiative
+// forcing (spin-up from nothing). 5000 m is the depth FORCING_DEFAULTS (DeltaH 3000 m = 0.6 x depth) is tuned for.
+export const CASE_DEPTH = { bump: BUMP.H0, kelvin: 500, rest: 5000 };
 
 // Rossby-Haurwitz wave on a RESTING sphere (case 'rh4'): psi = a^2 K cos^R(phi) sin(phi) cos(R lambda)
 // (Williamson case 6 with the solid-body part omega = 0), height from nonlinear balance. psi is the
@@ -121,6 +124,13 @@ export function makeSphereIC(caseId, { nlat, nlon, T = Math.floor((nlon - 1) / 3
         h[k] = restDepth + amp * Math.exp(-(d / r0) * (d / r0));
         f[k] = 2 * Omega * Math.sin(ph);
       }
+    }
+    return finish({ h, u, v, hs, f }, w, nlat, nlon);
+  }
+  if (caseId === 'rest') {
+    for (let j = 0; j < nlat; j++) {
+      h.fill(restDepth, j * nlon, (j + 1) * nlon);
+      f.fill(2 * Omega * mu[j], j * nlon, (j + 1) * nlon);
     }
     return finish({ h, u, v, hs, f }, w, nlat, nlon);
   }

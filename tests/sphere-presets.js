@@ -54,7 +54,9 @@ async function main() {
   const visible = (id) => { const el = $(id); const g = el.closest('label') ?? el; return W.getComputedStyle(g).display !== 'none'; };
 
   check('page starts on the sphere with test case bump, moisture on', sim.geometry.id === 'sphere' && sim.testCase === 'bump' && $('moisture-check').checked);
-  check('preset menu visible on the sphere', $('preset-label').style.display !== 'none' && $('preset-select').options.length >= 8,
+  const FCTRL = ['forcing-check', 'fmode-select', 'season-slider', 'sunlon-slider', 'deltah-slider', 'taurad-slider', 'taudrag-slider', 'couple-check'];
+  check('forcing: checkbox default off and shown; sub-controls hidden while off', !$('forcing-check').checked && !sim.forcingEnabled && visible('forcing-check') && FCTRL.slice(1).every(id => !visible(id)));
+  check('preset menu visible on the sphere', $('preset-label').style.display !== 'none' && $('preset-select').options.length >= 12,
     `(${[...$('preset-select').options].map(o => o.value).join(', ')})`);
 
   async function runSteps(n) {
@@ -94,6 +96,22 @@ async function main() {
       exp(`terrain ${sim.terrain} want ${wantOn}`, sim.terrain === wantOn && $('terrain-check').checked === wantOn);
       if (p.terrain) exp('preset with terrain:true has a case with topography', !!info);
     }
+    if (g.id === 'sphere') { // radiative forcing (T13c): the preset's settings on the sim and on the controls, visibility
+      const fp = p.forcing, f = sim.forcing;
+      exp(`forcing enabled ${f.enabled}`, f.enabled === !!fp?.enabled && $('forcing-check').checked === !!fp?.enabled);
+      if (fp) {
+        exp(`forcing values ${JSON.stringify(f)}`, f.mode === fp.mode && near(f.declination, fp.declination) && near(f.subsolarLon, fp.subsolarLon) && near(f.DeltaH, fp.DeltaH)
+          && near(f.tauRad, fp.tauRad) && f.tauDrag === fp.tauDrag && f.couple === !!fp.couple);
+        exp('forcing controls show the values', $('fmode-select').value === fp.mode && near(+$('season-slider').value, fp.declination) && near(+$('sunlon-slider').value, fp.subsolarLon)
+          && near(+$('deltah-slider').value, fp.DeltaH) && near(+$('taurad-slider').value, fp.tauRad) && near(+$('taudrag-slider').value, fp.tauDrag) && $('couple-check').checked === !!fp.couple);
+        exp('forcing sub-controls visible (sun longitude only for point-sun, coupling only with moisture)', ['fmode-select', 'season-slider', 'deltah-slider', 'taurad-slider', 'taudrag-slider'].every(visible)
+          && visible('sunlon-slider') === (fp.mode === 'point-sun') && visible('couple-check') === sim.moisture);
+        exp(`DeltaH ${f.DeltaH} <= 0.6 x depth ${sim.maxDeltaH}`, f.DeltaH <= sim.maxDeltaH + 1e-9);
+        exp(`coupling ${sim.couplingActive}`, sim.couplingActive === (!!fp.couple && sim.moisture));
+      } else {
+        exp('forcing sub-controls hidden', FCTRL.slice(1).every(id => !visible(id)) && visible('forcing-check') && !sim.couplingActive);
+      }
+    } else exp('flat: all forcing controls hidden', FCTRL.every(id => !visible(id)));
     exp('step reset to 0', sim.step === 0);
     exp('description shown', p.description ? $('preset-desc').textContent === p.description && $('preset-desc').style.display !== 'none' : $('preset-desc').style.display === 'none');
     const steps = g.id === 'sphere' ? 300 : 200;
@@ -176,6 +194,59 @@ async function main() {
     check('terrain: re-applying the mountain preset turns it on again', sim.terrain && $('terrain-check').checked && sel.value === 'mountain');
     $('preset-select').value = 'rossby-wave'; fire($('preset-select'), 'change'); await sleep(50);
     check('terrain: next preset (no topography) hides it', !visible('terrain-check') && !sim.terrain);
+  }
+
+  // forcing controls (T13c): visibility, ranges, DeltaH bound, drag-off end, custom state
+  {
+    const sel = $('preset-select');
+    $('preset-select').value = 'default'; fire(sel, 'change'); await sleep(50);
+    check('forcing: default preset leaves forcing off, controls hidden', !sim.forcingEnabled && FCTRL.slice(1).every(id => !visible(id)));
+    $('forcing-check').checked = true; fire($('forcing-check'), 'change'); await sleep(30);
+    check('forcing: ticking the checkbox enables it, shows season / DeltaH / tau controls (not sun lon), menu shows (custom)',
+      sim.forcingEnabled && ['fmode-select', 'season-slider', 'deltah-slider', 'taurad-slider', 'taudrag-slider', 'couple-check'].every(visible) && !visible('sunlon-slider') && sel.value === 'custom');
+    $('fmode-select').value = 'point-sun'; fire($('fmode-select'), 'change'); await sleep(30);
+    check('forcing: point-sun shows the sun longitude slider', sim.forcing.mode === 'point-sun' && visible('sunlon-slider'));
+    $('sunlon-slider').value = 270; fire($('sunlon-slider'), 'input'); $('season-slider').value = -12.5; fire($('season-slider'), 'input');
+    check('forcing: sliders reach the sim (sun lon 270, season -12.5) and their value labels', sim.forcing.subsolarLon === 270 && sim.forcing.declination === -12.5 && $('sunlon-val').textContent === '270' && $('season-val').textContent === '-12.5');
+    $('moisture-check').checked = false; fire($('moisture-check'), 'change');
+    check('forcing: coupling checkbox hidden while moisture is off, back with moisture', !visible('couple-check') && ($('moisture-check').checked = true, fire($('moisture-check'), 'change'), visible('couple-check')));
+    $('taudrag-slider').value = $('taudrag-slider').max; fire($('taudrag-slider'), 'input');
+    check('forcing: tau_drag slider at its right end = off (Infinity), label "off"', sim.forcing.tauDrag === Infinity && $('taudrag-val').textContent === 'off');
+    $('taudrag-slider').value = 20; fire($('taudrag-slider'), 'input');
+    check('forcing: tau_drag 20 back', sim.forcing.tauDrag === 20 && $('taudrag-val').textContent === '20');
+    $('taurad-slider').value = 3.5; fire($('taurad-slider'), 'input');
+    check('forcing: tau_rad 3.5 days', sim.forcing.tauRad === 3.5 && $('taurad-val').textContent === '3.5');
+    // DeltaH bound follows the depth (test case rest: depth slider)
+    $('case-select').value = 'rest'; fire($('case-select'), 'change'); await sleep(30);
+    check('rest case: depth slider (mean depth) visible, sigma hidden, depth 5000, DeltaH slider max 3000', visible('H-slider') && !visible('sigma-slider') && +$('H-slider').value === 5000 && +$('deltah-slider').max === 3000, `max ${$('deltah-slider').max}`);
+    $('deltah-slider').value = 3000; fire($('deltah-slider'), 'input');
+    $('H-slider').value = 2000; fire($('H-slider'), 'input'); await sleep(30);
+    check('depth 2000: DeltaH 3000 clamped to 1200, slider max 1200, value label updated', sim.forcing.DeltaH === 1200 && +$('deltah-slider').max === 1200 && +$('deltah-slider').value === 1200 && $('deltah-val').textContent === '1200', `DeltaH ${sim.forcing.DeltaH} max ${$('deltah-slider').max}`);
+    $('H-slider').value = 8000; fire($('H-slider'), 'input'); await sleep(30);
+    check('depth 8000: slider max grows to 4800, DeltaH stays 1200', +$('deltah-slider').max === 4800 && sim.forcing.DeltaH === 1200);
+    $('H-slider').value = 1000; fire($('H-slider'), 'input'); await sleep(30);
+    check('depth 1000: DeltaH clamped to 600, step 50', sim.forcing.DeltaH === 600 && +$('deltah-slider').max === 600 && $('deltah-slider').step === '50');
+    await runSteps(60);
+    // a forcing preset, then edit -> custom, re-apply restores; a non-forcing preset switches forcing off but keeps the values
+    sel.value = 'equinox-jets'; fire(sel, 'change'); await sleep(50);
+    check('equinox-jets: season 0, DeltaH 3000 at depth 5000, forcing on, no (custom)', sim.forcingEnabled && sim.forcing.declination === 0 && sim.forcing.DeltaH === 3000 && +$('H-slider').value === 5000 && sel.value === 'equinox-jets');
+    $('season-slider').value = 10; fire($('season-slider'), 'input');
+    check('equinox-jets: moving the season slider -> (custom)', sel.value === 'custom' && sim.forcing.declination === 10);
+    sel.value = 'equinox-jets'; fire(sel, 'change'); await sleep(50);
+    check('equinox-jets re-applied: season back to 0, no (custom), state restarted', sim.forcing.declination === 0 && +$('season-slider').value === 0 && sel.value === 'equinox-jets' && sim.step === 0);
+    $('taurad-slider').value = 4; fire($('taurad-slider'), 'input');
+    sel.value = 'solstice-winter-jet'; fire(sel, 'change'); await sleep(50);
+    check('solstice-winter-jet: declination 23.5, tau_rad back to 10 (presets set all forcing values)', sim.forcing.declination === 23.5 && sim.forcing.tauRad === 10 && +$('season-slider').value === 23.5, `slider ${$('season-slider').value}`);
+    sel.value = 'rossby-wave'; fire(sel, 'change'); await sleep(50);
+    check('a non-forcing preset switches forcing off and hides its controls (settings kept)', !sim.forcingEnabled && !$('forcing-check').checked && FCTRL.slice(1).every(id => !visible(id)) && sim.forcing.declination === 23.5);
+    sel.value = 'sun-moisture'; fire(sel, 'change'); await sleep(50);
+    check('sun-moisture: moisture on, coupling checked and active, display = tracer q', sim.moisture && $('couple-check').checked && sim.couplingActive && sim.mode === 6);
+    await runSteps(100);
+    $('moisture-check').checked = false; fire($('moisture-check'), 'change');
+    check('moisture off: coupling inactive, checkbox hidden; on again: coupling restored', !sim.couplingActive && !visible('couple-check') && ($('moisture-check').checked = true, fire($('moisture-check'), 'change'), sim.couplingActive && visible('couple-check')));
+    // test-case change keeps forcing settings; display modes 9 / 10 exist
+    check('display list has wind speed (9) and zonal wind (10)', [...$('display-select').options].some(o => o.value === '9') && [...$('display-select').options].some(o => o.value === '10'));
+    for (const m of [9, 10]) { $('display-select').value = String(m); fire($('display-select'), 'change'); await runSteps(2); check(`display mode ${m}: sim mode ${sim.mode}, default gain 5`, sim.mode === m && sim.gain === 5); }
   }
 
   // flat: switch geometry, apply every flat preset (explicit gain honoured), back to the sphere

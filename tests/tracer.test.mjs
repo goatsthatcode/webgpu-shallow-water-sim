@@ -12,7 +12,7 @@ import {
   cubicWeightsUniform, cubicWeights, flatDeparture, cubicFlat, flatStep,
   sphereGrid, sphereLocate, cart, latlon, cubicSphere, sphereDeparture, sphereStep,
 } from '../src/tracer-sl-cpu.js';
-import { GAMMA, RH_CRIT, flatTproxy, sphereTproxy, qSat, moistureSources, flatRows, sphereRows } from '../src/tracer-physics.js';
+import { GAMMA, RH_CRIT, K_COUPLE, T_OFFSET, COUPLE_LIM, coupledTproxy, finishStep, flatTproxy, sphereTproxy, qSat, moistureSources, flatRows, sphereRows } from '../src/tracer-physics.js';
 import { williamson1, sphereNorms, flatTranslation, flatNorms, upwindStep, fmtNorms, FLAT_T, EARTH_A, W1 } from './tracer-cases.js';
 
 const quick = process.argv.includes('--quick');
@@ -279,6 +279,22 @@ if (!quick) {
     const z = new Float64Array(nx * ny);
     budget('sphere quiescent', rows, nx, ny, (q, diag) => sphereStep(Gs, q, z, z, { dt, a: EARTH_A, sources: src, fixer: true, diag }), q0, src, dt, 40);
   }
+}
+
+// ── 6. (T13c) temperature-coupled q_sat: per-cell Tproxy from the height field ───────────────────────
+{
+  check('coupledTproxy: T_OFFSET at the mean, +1 per k DeltaH above it', Math.abs(coupledTproxy(5000, 5000, 3000) - T_OFFSET) + Math.abs(coupledTproxy(5000 + 0.2 * K_COUPLE * 3000, 5000, 3000) - T_OFFSET - 0.2), 1e-12);
+  check('coupledTproxy: clamped to +-1.5', Math.abs(coupledTproxy(1e9, 0, 3000) - COUPLE_LIM) + Math.abs(coupledTproxy(-1e9, 0, 3000) + COUPLE_LIM), 0);
+  check('coupledTproxy: DeltaH = 0 does not divide by zero', Number.isFinite(coupledTproxy(10, 0, 0)) ? 0 : 1, 0);
+  // finishStep: Tcell equal to the row profile == the row path (bit-identical); a varying Tcell is used per cell
+  const nx = 16, ny = 8, rows = flatRows(ny), q = Float64Array.from({ length: nx * ny }, (_, k) => 0.3 + 0.2 * Math.sin(k)), src = { k_evap: 0.3, k_prec: 1, q_sat: 1, rateScale: 1 };
+  const Trow = new Float64Array(nx * ny); for (let j = 0; j < ny; j++) Trow.fill(rows.T[j], j * nx, (j + 1) * nx);
+  const a = finishStep(rows, nx, ny, q, q, { sources: src, fixer: true, dt: 0.4 }), b = finishStep(rows, nx, ny, q, q, { sources: src, fixer: true, dt: 0.4, Tcell: Trow });
+  check('finishStep: Tcell = row profile is bit-identical to the row path', a.every((x, k) => Object.is(x, b[k])) ? 0 : 1, 0);
+  const Tc = Float64Array.from(Trow, (t, k) => t + 0.5 * Math.sin(3 * k)), c = finishStep(rows, nx, ny, q, q, { sources: src, fixer: false, dt: 0.4, Tcell: Tc });
+  let worst = 0;
+  for (let k = 0; k < nx * ny; k++) worst = Math.max(worst, Math.abs(c[k] - moistureSources(q[k], Tc[k], src, 0.4).q));
+  check('finishStep: per-cell Tcell == moistureSources(q, Tcell[k])', worst, 0);
 }
 
 console.log(failed ? `\nFAILED (${failed})` : '\nALL PASS');

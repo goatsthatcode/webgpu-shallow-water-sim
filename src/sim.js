@@ -4,6 +4,10 @@ import { createTracer }       from './tracer-state.js';
 import { createRenderer }     from './render.js';
 import { GAMMA }              from './tracer-physics.js';
 import { createCamera }       from './camera.js';
+import { buildPhiEqSpec, FORCING_DEFAULTS } from './spectral/forcing.js';
+
+const DAY = 86400;
+export const DELTAH_MAX_FRAC = 0.6; // DeltaH <= 0.6 x mean depth (docs/SPEC-T13-forcing.md: the cold pole must keep a positive depth)
 
 export function createSimulation(device, canvasFormat, initialScheme, initialGeometry = 'flat') {
   // ── Mutable physics state (survives geometry switches) ───────────────────
@@ -39,6 +43,18 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   let moisture = true;
   const effLambda = () => (moisture ? lambda : 0);
 
+  // Radiative forcing (T13c; sphere only, scheme.setForcing of spectral-swe.js). Settings live here, survive
+  // reset / scheme rebuild / geometry switches and are re-applied by makeScheme; off by default (then nothing is
+  // encoded and every result is bit-identical to a build without it). Angles in degrees, times in days (UI units).
+  // `couple` = moisture q_sat follows the forced temperature proxy (tracer-state.js setCoupling); effective only
+  // while forcing and moisture are on.
+  const forcing = {
+    enabled: false, couple: false, mode: FORCING_DEFAULTS.mode, declination: 0,
+    subsolarLon: (FORCING_DEFAULTS.subsolarLon * 180) / Math.PI, DeltaH: FORCING_DEFAULTS.DeltaH,
+    tauRad: FORCING_DEFAULTS.tauRad / DAY, tauDrag: FORCING_DEFAULTS.tauDrag / DAY, // days; tauDrag Infinity = drag off
+  };
+  let onForcingChange = null; // main.js hook: the sim changed a forcing value itself (DeltaH clamp)
+
   // ── Per-geometry resources (rebuilt by setGeometry) ──────────────────────
   let geometry, nx, ny, swe, params, tracer, renderer, scheme, schemeName;
 
@@ -65,8 +81,38 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
       precip: tracer.precip, diag: tracer.diag, precipRateScale: geometry.tracer?.rateScale ?? 1,
     });
     s.setLambda?.(effLambda()); // schemes with their own uniforms (spectral-swe); flat ones read Params.lambda
+    pushForcing(s, true);
     return s;
   }
+
+  // ── Radiative forcing plumbing ───────────────────────────────────────────
+  // Largest DeltaH allowed for the current state: 0.6 x the area-mean depth of the IC (geometries without
+  // meanDepth, i.e. flat, have no forcing).
+  const maxDeltaH = () => (geometry.meanDepth > 0 ? Math.round(DELTAH_MAX_FRAC * geometry.meanDepth * 1000) / 1000 : Infinity); // mm: the f32 area mean is 5000 +- 1e-10
+  // Clamp DeltaH to the bound (after depth / test case / geometry changes). Returns true if it changed.
+  function clampDeltaH() {
+    const m = maxDeltaH();
+    if (!(forcing.DeltaH > m)) return false;
+    forcing.DeltaH = m;
+    return true;
+  }
+  // Send the settings to scheme s (default: the active one). full: also (re)build and upload Phi_eq'
+  // (needed after mode / declination / subsolarLon / DeltaH changes and on a new scheme); otherwise only the
+  // switch and the two relaxation rates move. Disabled forcing never allocates anything on the scheme.
+  function pushForcing(s = scheme, full = false) {
+    if (!s.setForcing) return;
+    const days = (d) => (d === Infinity ? Infinity : d * DAY);
+    if (!forcing.enabled) { s.setForcing({ enabled: false }); return; }
+    const o = { enabled: true, tauRad: days(forcing.tauRad), tauDrag: days(forcing.tauDrag) };
+    if (full) {
+      const f = forcing;
+      o.phiEqSpec = (ctx) => buildPhiEqSpec({ ...ctx, mode: f.mode, declination: f.declination * Math.PI / 180,
+        subsolarLon: f.subsolarLon * Math.PI / 180, DeltaH: f.DeltaH });
+    }
+    s.setForcing(o);
+  }
+  const couplingOn = () => forcing.enabled && forcing.couple && moisture && !!geometry.tracer?.coupling;
+  function syncCoupling() { tracer.setCoupling({ on: couplingOn(), DeltaH: forcing.DeltaH }); }
 
   // The tracer computes mean(P) (diag[3]) only for schemes that read it (flat LF/RK4: needsPrecipMean)
   // and only while lambda != 0 (it costs a single-workgroup reduction per step).
@@ -91,8 +137,10 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     tracer.reset();
     gain = defaultGainFor(mode); // display default per geometry (and display mode)
     schemeName = wantedScheme && geometry.schemes[wantedScheme] ? wantedScheme : geometry.defaultScheme;
+    clampDeltaH();
     scheme = makeScheme(schemeName);
     syncLatent();
+    syncCoupling();
   }
 
   // Default display gain for a display mode: geometry.defaultGainFor(mode) if it has one (per mode, and on
@@ -166,7 +214,8 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
 
   function reset() {
     step = 0;
-    swe.uploadIC(sigma);
+    swe.uploadIC(sigma); // may change the mean depth (rest / bump / kelvin cases follow the depth slider)
+    if (clampDeltaH()) { pushForcing(scheme, true); syncCoupling(); onForcingChange?.(); }
     scheme.setCur(0);
     tracer.reset();
   }
@@ -206,6 +255,15 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     schemeName = name;
     scheme.setCur(prevCur);
     syncLatent();
+  }
+
+  // Forcing setters. Spectrum parameters rebuild Phi_eq' (~1 ms) and re-upload it; taus only move 2 rates.
+  function setForcingValue(key, v, full) {
+    forcing[key] = v;
+    if (key === 'DeltaH') clampDeltaH();
+    pushForcing(scheme, full);
+    if (key === 'DeltaH' && couplingOn()) syncCoupling();
+    if (key === 'DeltaH' && forcing[key] !== v) onForcingChange?.();
   }
 
   // Geometry switch = full reset: grid shapes differ, so all state is rebuilt.
@@ -270,11 +328,45 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
       tracer.reset();           // off: drop stale precip; on: start dry (also the mass-fixer reference, which is recomputed each step)
       scheme.setLambda?.(effLambda());
       syncLatent();
+      syncCoupling();
       if (!on && isMoistureMode(mode)) setDisplayMode(0);
     },
     get moisture()   { return moisture; },
     // Controls hidden by the active geometry plus, while moisture is off, its moisture controls.
-    get hiddenControls() { return [...(geometry.hiddenControls ?? []), ...(moisture ? [] : geometry.moistureControls ?? [])]; },
+    get hiddenControls() {
+      const h = [...(geometry.hiddenControls ?? []), ...(moisture ? [] : geometry.moistureControls ?? [])];
+      const fc = geometry.forcingControls; // sphere: sub-controls only while forcing is on, sun longitude only for point-sun, coupling only with moisture
+      if (fc) {
+        if (!forcing.enabled) h.push(...fc.sub);
+        else { if (forcing.mode !== 'point-sun') h.push(fc.sunLon); if (!moisture) h.push(fc.couple); }
+      }
+      return h;
+    },
+    // Radiative forcing (T13c). Getters return the current settings (days / degrees / metres); setters apply
+    // them to the scheme at once (no reset). setForcingEnabled(true) on a geometry without forcing is a no-op
+    // on the scheme (the settings are kept for the sphere). maxDeltaH = 0.6 x mean depth (Infinity on flat).
+    get forcing() { return { ...forcing }; },
+    get forcingEnabled() { return forcing.enabled; },
+    get forcingSupported() { return !!scheme.setForcing; },
+    get maxDeltaH() { return maxDeltaH(); },
+    set onForcingChange(fn) { onForcingChange = fn; },
+    setForcingEnabled(on) {
+      on = !!on;
+      if (on === forcing.enabled) return;
+      forcing.enabled = on;
+      clampDeltaH();
+      pushForcing(scheme, true);
+      syncCoupling();
+    },
+    setForcingMode(m) { if (m !== 'zonal-mean' && m !== 'point-sun') throw new Error(`unknown forcing mode '${m}'`); setForcingValue('mode', m, true); },
+    setDeclination(deg) { setForcingValue('declination', deg, true); },
+    setSubsolarLon(deg) { setForcingValue('subsolarLon', deg, true); },
+    setDeltaH(m) { setForcingValue('DeltaH', Math.max(0, m), true); },
+    setTauRad(days) { setForcingValue('tauRad', days, false); },
+    setTauDrag(days) { setForcingValue('tauDrag', days, false); }, // Infinity = drag off
+    setCoupleMoisture(on) { forcing.couple = !!on; syncCoupling(); },
+    get coupleMoisture() { return forcing.couple; },
+    get couplingActive() { return couplingOn(); },
     isModeAvailable(m) { return moisture || !isMoistureMode(m); },
     get step()       { return step; },
     get simTime()    { return step * geometry.dt; },

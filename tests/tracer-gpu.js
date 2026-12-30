@@ -15,7 +15,7 @@ import { createParams } from '../src/params.js';
 import { createTracer } from '../src/tracer-state.js';
 import { createSimulation } from '../src/sim.js';
 import { flatStep, sphereGrid, sphereStep } from '../src/tracer-sl-cpu.js';
-import { flatRows, sphereRows } from '../src/tracer-physics.js';
+import { flatRows, sphereRows, coupledTproxy } from '../src/tracer-physics.js';
 import { williamson1, sphereNorms, flatTranslation, flatNorms, fmtNorms, FLAT_T, EARTH_A, W1 } from './tracer-cases.js';
 import { fnv1a } from './flat-cases.js';
 
@@ -141,6 +141,38 @@ async function main() {
     let umax = 0; for (let k = 0; k < n; k++) umax = Math.max(umax, Math.hypot(u[k], v[k]));
     check(`sphere one step GPU vs CPU, dt = ${dt} s (max |diff|, q ~ 0.5)`, st.mx < 1e-4 || (st.p999 < 1e-6 && st.big < 20),
       `max ${st.mx.toExponential(2)}, p99.9 ${st.p999.toExponential(2)}, cells > 1e-4: ${st.big}; max |V| ${umax.toFixed(1)} m/s, max displacement ${(umax * dt / 1000).toFixed(0)} km`);
+    R.destroy();
+  }
+
+  // 2b. (T13c) sphere one step with the temperature-coupled q_sat: Tproxy per cell from the height field (block 0)
+  {
+    const SRCC = { k_evap: 0.05, k_prec: 2, q_sat: 0.5 };
+    const R = makeRig(device, 'sphere', { dt: 600, sources: SRCC });
+    const { nx, ny } = R, n = nx * ny, DeltaH = 3000, hMean = 5000;
+    const pu = smoothField(nx, ny, 5), pv = smoothField(nx, ny, 9);
+    const u = Float32Array.from(pu, (x) => 8 * x), v = Float32Array.from(pv, (x) => 8 * x);
+    // h: warm equatorial belt (+-1500 m) plus a non-zonal smooth part; exceeds the +-1.5 clamp range at the poles
+    const hf = smoothField(nx, ny, 101, 6);
+    const h = Float32Array.from(hf, (x, k) => hMean + 1500 * Math.cos(2 * G.phi[Math.floor(k / nx)]) + 400 * x - 2500 * Math.max(0, Math.abs(G.phi[Math.floor(k / nx)]) - 1.4));
+    const q = Float32Array.from(smoothField(nx, ny, 77, 10), (x) => Math.max(0, 0.15 + 0.1 * x));
+    R.params.set({ h_ref: hMean }); R.params.upload();
+    R.setVel(u, v); device.queue.writeBuffer(R.swe.bufs[0], 0, h);
+    const Tcell = Float64Array.from(h, (x) => coupledTproxy(x, hMean, DeltaH));
+    const srcCpu = { ...SRCC, rateScale: 1 / 3600 };
+    const cpu = (T) => sphereStep(G, Float64Array.from(q), Float64Array.from(u), Float64Array.from(v), { dt: 600, a: EARTH_A, fixer: true, sources: srcCpu, Tcell: T });
+    // coupling off: GPU == CPU with the static row profile; on: == CPU with Tcell
+    R.setQ(q); R.run(1); const goff = await R.q();
+    R.tracer.setCoupling({ on: true, DeltaH }); R.setQ(q); R.run(1); const gon = await R.q();
+    const coff = cpu(null), con = cpu(Tcell);
+    const so = diffStats(goff, coff, 0.5), sn = diffStats(gon, con, 0.5);
+    let dmax = 0; for (let k = 0; k < n; k++) dmax = Math.max(dmax, Math.abs(gon[k] - goff[k]));
+    let clamped = 0; for (const t of Tcell) if (Math.abs(t) >= 1.5) clamped++;
+    check('sphere one step, coupling off: GPU vs CPU static profile', so.mx < 1e-4 || (so.p999 < 1e-6 && so.big < 20), `max ${so.mx.toExponential(2)}`);
+    check('sphere one step, coupling ON: GPU vs CPU per-cell Tproxy (cs_apply_coupled)', sn.mx < 1e-4 || (sn.p999 < 1e-6 && sn.big < 20),
+      `max ${sn.mx.toExponential(2)}, p99.9 ${sn.p999.toExponential(2)}, cells > 1e-4: ${sn.big}; clamped cells ${clamped}; coupled-vs-static differ by up to ${dmax.toExponential(2)}`);
+    check('coupled step differs from the static one (coupling is actually used)', dmax > 1e-3);
+    R.tracer.setCoupling({ on: false }); R.setQ(q); R.run(1); const goff2 = await R.q();
+    check('coupling switched off again: bit-identical to the never-coupled step', goff2.every((x, k) => Object.is(x, goff[k])));
     R.destroy();
   }
 

@@ -1,6 +1,6 @@
 import { withParams } from './params.js';
 import postWGSL from './shaders/tracer-post.wgsl?raw';
-import { GAMMA, RH_CRIT } from './tracer-physics.js';
+import { GAMMA, RH_CRIT, K_COUPLE, T_OFFSET, COUPLE_LIM } from './tracer-physics.js';
 
 const WG_SIZE = 8; // matches @workgroup_size(8, 8) in tracer.wgsl / tracer-sphere.wgsl
 
@@ -33,6 +33,11 @@ const WG_SIZE = 8; // matches @workgroup_size(8, 8) in tracer.wgsl / tracer-sphe
 // 7 accum (running sum of dP = precip * dt * rateScale, i.e. total precipitated q per cell; zero after reset),
 // 8 mean(P) partial sums (T8d). 6 storage bindings (WebGPU limit 8 per stage).
 //
+// Temperature coupling (T13c, geometries with tracer.coupling, i.e. the sphere): setCoupling({ on, DeltaH }) switches
+// the apply pass to cs_apply_coupled (own pipeline + bind group layout = the post layout with the SWE state at
+// binding 9 instead of the mean(P) buffer, so 7 storage buffers; compiled on first use), where q_sat uses
+// Tproxy = clamp(T_OFFSET + (h - h_ref)/(K_COUPLE DeltaH)) from block 0 of the state buffer. While off, nothing changes.
+//
 // Exposed buffers: bufs (q ping-pong, `cur` = latest), precip (one f32 per cell, rate = precipitated q
 // per slider time unit during the last tick (flat per model time, sphere per model hour); rewritten
 // every tick, zero after reset; for display and the T8d latent-heating feedback), accum (display-only running
@@ -48,7 +53,7 @@ export function createTracer(device, geometry, swe, params, initial) {
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   }));
   const tparamsBuf = device.createBuffer({
-    label: 'tracer-params', size: 32,
+    label: 'tracer-params', size: 48, // 8 floats + 4 coupling floats read by cs_apply_coupled (tracer-post.wgsl)
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
   const table = cfg.table ?? new Float32Array(4);
@@ -78,11 +83,13 @@ export function createTracer(device, geometry, swe, params, initial) {
   });
   device.queue.writeBuffer(rowInfoBuf, 0, rowInfo);
 
-  const tscratch = new Float32Array(8);
+  const tscratch = new Float32Array(12);
   let fixerOn = 1;
+  let coupleOn = 0, coupleInv = 0;
   function setParams({ k_evap, k_prec, q_sat, fixer }) {
     if (fixer !== undefined) fixerOn = fixer ? 1 : 0;
-    tscratch.set([k_evap, k_prec, q_sat, cfg.rateScale ?? 1, cfg.radius ?? 0, GAMMA, RH_CRIT, fixerOn]);
+    tscratch.set([k_evap, k_prec, q_sat, cfg.rateScale ?? 1, cfg.radius ?? 0, GAMMA, RH_CRIT, fixerOn,
+                  coupleOn, coupleInv, COUPLE_LIM, T_OFFSET]);
     device.queue.writeBuffer(tparamsBuf, 0, tscratch);
   }
   setParams(initial);
@@ -160,13 +167,52 @@ export function createTracer(device, geometry, swe, params, initial) {
     ],
   }));
 
+  // T13c coupling: lazily created on first setCoupling({ on: true }).
+  let coupled = null; // { pipeline, bgs[tc][sc] }
+  function ensureCoupled() {
+    if (coupled) return coupled;
+    const layout = device.createBindGroupLayout({ entries: [0, 1, 2, 3, 4, 5, 6, 7, 9].map(b => ({
+      binding: b, visibility: C,
+      buffer: { type: b === 0 || b === 1 ? 'uniform' : [2, 6, 9].includes(b) ? 'read-only-storage' : 'storage' },
+    })) });
+    const pipeline = device.createComputePipeline({
+      label: 'tracer-cs_apply_coupled',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+      compute: { module: postModule, entryPoint: 'cs_apply_coupled' },
+    });
+    const bgs = [0, 1].map(tc => [0, 1].map(sc => device.createBindGroup({
+      label: `tracer-post-coupled-tc${tc}-sc${sc}`, layout, entries: [
+        { binding: 0, resource: { buffer: params.buf } },
+        { binding: 1, resource: { buffer: tparamsBuf } },
+        { binding: 2, resource: { buffer: bufs[tc] } },
+        { binding: 3, resource: { buffer: bufs[1 - tc] } },
+        { binding: 4, resource: { buffer: precip } },
+        { binding: 5, resource: { buffer: diag } },
+        { binding: 6, resource: { buffer: rowInfoBuf } },
+        { binding: 7, resource: { buffer: accum } },
+        { binding: 9, resource: { buffer: swe.bufs[sc] } },
+      ],
+    })));
+    return (coupled = { pipeline, bgs });
+  }
+
   let cur = 0;
   let meanNeeded = false;
+  let lastParams = initial;
 
   return {
     bufs, precip, accum, diag,
     get cur() { return cur; },
-    setParams,
+    setParams(p) { lastParams = { ...lastParams, ...p }; setParams(lastParams); },
+    // T13c: DeltaH in metres (the forcing's equinox contrast). Ignored (stays off) for geometries without cfg.coupling.
+    setCoupling({ on, DeltaH = 3000 }) {
+      on = !!on && !!cfg.coupling;
+      coupleOn = on ? 1 : 0;
+      coupleInv = on ? 1 / (K_COUPLE * Math.max(DeltaH, 1)) : 0;
+      if (on) ensureCoupled();
+      setParams(lastParams);
+    },
+    get coupled() { return coupleOn === 1; },
     // Latent heating (T8d): dispatch the mean(P) pair every tick only while some scheme reads diag[3].
     setMeanNeeded(on) {
       if (on && !meanNeeded) { // refresh now (own submission, queued before the next frame)
@@ -188,8 +234,15 @@ export function createTracer(device, geometry, swe, params, initial) {
       pass.setPipeline(reducePipeline);
       pass.setBindGroup(0, postBgs[cur]);
       pass.dispatchWorkgroups(1);
-      pass.setPipeline(applyPipeline);
-      pass.dispatchWorkgroups(Math.ceil(nx / WG_SIZE), Math.ceil(ny / WG_SIZE));
+      if (coupleOn) {
+        pass.setPipeline(coupled.pipeline);
+        pass.setBindGroup(0, coupled.bgs[cur][sweCur]);
+        pass.dispatchWorkgroups(Math.ceil(nx / WG_SIZE), Math.ceil(ny / WG_SIZE));
+        pass.setBindGroup(0, postBgs[cur]); // restore the default layout for the mean(P) pair
+      } else {
+        pass.setPipeline(applyPipeline);
+        pass.dispatchWorkgroups(Math.ceil(nx / WG_SIZE), Math.ceil(ny / WG_SIZE));
+      }
       if (meanNeeded) encodeMean(pass);
       pass.end();
       cur = 1 - cur;

@@ -94,7 +94,20 @@ With dt = 600 s the per-step factor is 0.946 at l = T and `1 − 8.4e-14` at l =
 
 GPU (float32) versus the float64 CPU solver, from `tests/swe-sphere-gpu.html` as documented in `docs/SPEC-T7-sphere-swe.md`: case 2 after 5 days l2(h) = 1.2e-7 (alpha 0) and 2.6e-7 (alpha pi/4); case 5 day-15 snapshot samples differ from the CPU by at most 0.0095 m; one filtered RK4 step differs by about 1e-6 of the field maximum. The f32 limit dominates those numbers.
 
-Test cases in the UI (`src/geometries/sphere-ic.js`): `WS2: steady zonal flow`, `WS2: steady flow, tilted 45°` (uses the rotated Coriolis parameter, so the flow stays steady), `WS5: flow over a mountain`, `height bump, resting sphere` (default), `Rossby-Haurwitz wave R=4`, `equatorial bump (Kelvin wave)`, `Galewsky jet (barotropic instability)`, `Galewsky jets, both hemispheres`. The balanced cases (R-H, Galewsky) get their height from nonlinear balance computed on the CPU at the page's truncation.
+Test cases in the UI (`src/geometries/sphere-ic.js`): `WS2: steady zonal flow`, `WS2: steady flow, tilted 45°` (uses the rotated Coriolis parameter, so the flow stays steady), `WS5: flow over a mountain`, `height bump, resting sphere` (default), `Rossby-Haurwitz wave R=4`, `equatorial bump (Kelvin wave)`, `Galewsky jet (barotropic instability)`, `Galewsky jets, both hemispheres`, and `rest (uniform depth; for radiative forcing)` (a motionless layer of uniform depth, 5000 m by default, set by the mean-depth slider, no terrain: the starting point for the forcing below). The balanced cases (R-H, Galewsky) get their height from nonlinear balance computed on the CPU at the page's truncation.
+
+### Radiative forcing and drag (sphere; T13)
+
+An optional **forcing** switch (off by default; then nothing is computed and every other result is bit-identical) adds two terms to the spectral model, applied as an exact operator split once per step after the RK4 update and the filter (`docs/SPEC-T13-forcing.md`, `src/spectral/forcing.js`, `src/spectral/swe-forcing.wgsl`):
+
+```
+∂Φ′/∂t  += −(Φ′ − Φ_eq′) / τ_rad          Newtonian relaxation toward an insolation-driven equilibrium
+∂ζ/∂t, ∂δ/∂t  += −(ζ, δ) / τ_drag          Rayleigh drag (surface friction)
+```
+
+`Φ_eq′ = g·ΔH·Q̂(φ, λ)` where Q̂ is the insolation with its area mean removed (so the mean depth never changes) and scaled so that **ΔH is the equilibrium height contrast at equinox** (equator minus pole for the zonal mean, sub-solar point minus night side for the point sun). Two sun modes: `zonal mean` (day-averaged insolation of a spinning planet for the declination set by the season slider; symmetric in longitude, gives Earth-like jets) and `point sun` (a fixed sun at a chosen longitude, `max(0, cos zenith)`: a frozen day side and night side, a tidally locked planet). In a single layer the "temperature" is the height field: warm = deep.
+
+What to expect (measured, depth 5000 m, ΔH 3000 m, τ_rad 10 d, τ_drag 20 d, the defaults): from rest at equinox a westerly jet forms in each hemisphere near 60 degrees, 15.6 m/s at day 10, 25.7 at day 30, 28 m/s steady from day 90 (jet speed is about 9.3 m/s per 1000 m of ΔH). The jets are in gradient-wind balance to 0.05%. At the solstice (declination 23.4 degrees) the winter hemisphere gets **one** strong jet (about 52 m/s near 40 degrees after 60 days) and the summer hemisphere only weak easterlies. ΔH is limited to **0.6 × the mean depth** (the cold pole must keep a positive depth). **Limitations:** this is one layer, so "temperature" is the height field and there is no vertical structure or moist convection; the forced jets are broad and **stable, with no eddies** at the defaults (the Rayleigh-Kuo criterion is not met and drag damps any perturbation, so no weather appears); the **point sun is a frozen day side** (the pattern does not rotate; a moving sun / diurnal cycle is planned as T13b); the day-night height contrast is strongly flattened by gravity waves unless the layer is shallow and τ_rad short (the `tidally locked` preset uses 1000 m, τ_rad 1 d).
 
 ### Moisture tracer, precipitation and latent heating (both geometries)
 
@@ -105,6 +118,7 @@ A passive moisture field `q` is advected by the layer-1 (flat) / single-layer (s
 - **Evaporation (bulk):** `E = k_evap · max(0, q_sat − q)`.
 - **Precipitation:** `P = k_prec · max(0, q − RH_crit·q_sat)`, `RH_crit = 0.9`. Both are applied in a limited form (`k·dt` capped at 1), so q never overshoots q_sat or drops below `RH_crit·q_sat`. Poleward-moving moist air rains out because q_sat falls.
 - **Rate units:** the `k_evap`, `k_prec` sliders are per model time unit on the flat grid and **per model hour** on the sphere.
+- **Moisture coupling to the forced temperature (sphere, forcing on, T13c):** the `couple moisture to temperature` checkbox replaces the static profile by an evolving per-cell proxy from the height field, `T = 0.6 + (h − h̄)/(0.4·ΔH)` clamped to ±1.5 (h̄ = area-mean depth), so q_sat, evaporation and rain follow the forced warm belt (and move with the season slider). The constants were chosen so that at equinox the equator-pole range of T is about 2 like the static profile (1.75 for the spun-up default state, 2.4 for the equilibrium field) and the equator is near +1: see `K_COUPLE` / `T_OFFSET` in `src/tracer-physics.js`. It is one-way (the moisture does not change the dynamics beyond the optional λ term), off by default, and only shown while forcing and moisture are on; with it off the old static path runs unchanged (separate lazily built kernel `cs_apply_coupled`). Because the tropical height field is flat (the tropics are nearly isothermal in this layer), the coupled q_sat has a broad tropical plateau rather than the static profile's equatorial peak.
 - **Display:** `tracer q (moisture)`, `precipitation rate` (this step's P) and `accumulated precipitation` (running sum since reset, display only).
 - **Global mass fixer:** after advection q is rescaled multiplicatively (area-weighted) so advection does not change total moisture. On by default (`sim.setMassFixer`, no UI control).
 - **Latent heating feedback λ:** where it rains, the layer gains depth: flat `dh₁/dt += λ·(P − mean P)` (λ in h₁ units per unit q; slider 0 to 0.1, step 0.005), sphere `dΦ′/dt += g·λ·(P − mean P)` (λ in metres per unit q; slider 0 to 1500, step 50). The global mean of P is subtracted so mean depth does not drift (it stands in for radiative cooling; on the sphere the (0,0) coefficient is simply dropped, so Φ′₀₀ stays exactly 0). The default is **0 (off)**, and λ = 0 leaves the SWE fields bit-identical. The slider maxima are half of the largest value that stayed well-behaved in long test runs; λ is reset to 0 when switching geometry because the units differ.
@@ -114,7 +128,7 @@ A passive moisture field `q` is advected by the layer-1 (flat) / single-layer (s
 
 - **Sphere advection accuracy is modest.** Williamson case 1 (a cosine bell once around the sphere, T42, dt 600 s) gives normalized l2 of about 0.26-0.30 (0.29-0.31 with the mass fixer; alpha = 0, pi/4, pi/2 give 0.297 / 0.258 / 0.294 without it), and peaks are cut to roughly 62-71% of the initial max. The cause is repeated re-interpolation every step at a small Courant number (about 0.07) plus the quasi-monotone limiter clipping peaks; without the clamp l2 would be about 0.21. This was accepted on purpose (decision log in the T8 spec); flat translation is much better than the old upwind scheme (peak 0.86 versus 0.11).
 - **The mass fixer is a global correction, not a conservative scheme:** without it the sphere W1 mass drifts by +1.5% to +6.7% per revolution; with it, by about 1e-5 or less (in those tests it only scales q down, and it does not improve the l2 error).
-- **q_sat is static** (a fixed function of latitude/row; it does not respond to the h field), so moisture cannot feed back through temperature, only through the optional λ term.
+- **q_sat is static by default** (a fixed function of latitude/row). On the sphere with forcing on, the optional coupling switch above makes it follow the height field; the feedback of moisture on the temperature is still only the optional λ term.
 - **The feedback is lagged by one tracer step** (the P used in the SWE tendency is from the previous tracer step).
 - **No damping balances the feedback on the sphere.** There is no radiative or frictional sink, so at large λ the moist feedback runs away: for Williamson 5 (k_evap 0.01) 4000 m gave NaN by day 30 and 3000 m survived 30 days with the layer nearly emptied; above about 1000 m the feedback still grows after day 30. Watch long runs at high λ. On the flat grid a moist runaway grows above λ ≈ 0.2 (the linear model never produces NaN, but amplitudes keep rising).
 - Evaporation is uniform (no land/ocean mask, no wind dependence); there is no re-evaporation of rain, no vertical structure for moisture. See the backlog below.
@@ -201,7 +215,7 @@ Controls are hidden, not greyed out, when a geometry does not use them. The tabl
 | σ (IC width) | 0.03–0.20, step 0.01 | 0.10 | Flat: Gaussian IC width as a fraction of the domain (e-folding width σ·256 cells). Sphere: only for the `bump` case (e-folding radius 2σ radians, about 1270 km at 0.10). Takes effect on reset (changing the slider resets) |
 | H₁ / H (depth) | flat: 0.02–1.0, step 0.01 | 0.25 | Flat. Wave speed `c = √H` (single slab) is displayed; for two slabs the barotropic speed `c_bt = √(H₁+H₂)` |
 | H₂ (lower depth) | 0.02–1.0, step 0.01 | 0.25 | Flat, 2-slab only |
-| mean depth | 500–10000 m, step 20 | 5960 (bump), 500 (Kelvin) | Sphere only (the same slider re-labelled), remembered per case, visible only for `bump` and `kelvin`; changing it resets |
+| mean depth | 500–10000 m, step 20 | 5960 (bump), 500 (Kelvin), 5000 (rest) | Sphere only (the same slider re-labelled), remembered per case, visible only for `bump`, `kelvin` and `rest`; changing it resets (and re-clamps the ΔH slider, see Row 6) |
 | Ω (rotation, × Earth) | 0–3, step 0.05 | 1 | Sphere only. Rewrites the Coriolis grid live without resetting (watch the adjustment change) |
 | f (Coriolis) | 0–0.20, step 0.005 | 0 | Flat. f-plane base Coriolis; display shows L_R = c/f |
 
@@ -216,11 +230,13 @@ Controls are hidden, not greyed out, when a geometry does not use them. The tabl
 | terrain | on/off | on for WS5 and the `mountain` preset | Sphere, test cases with topography only (WS5; hidden otherwise). Overlay on map and globe: warm translucent tint, contour lines every 500 m and a white outline of the footprint (50 m) of the surface height h_s, with a one-line caption under the status text. Display only; does not change the simulation |
 | auto-rotate | on/off | off | Globe only. Spins the globe at 8 degrees per second |
 
-**Display modes** (flat, 1-slab shows modes 0-2 and 6-8; 2-slab adds 3-5; the sphere shows 0, 1, 2 and 6-8; modes 6-8 are hidden when moisture is off):
+**Display modes** (flat, 1-slab shows modes 0-2 and 6-8; 2-slab adds 3-5; the sphere shows 0, 1, 2, 9, 10 and 6-8; modes 6-8 are hidden when moisture is off):
 
 - **h anomaly** (0): flat `(h₁ − h_eq)·gain`; sphere `(h − area-mean initial depth)` scaled so that at gain 5 the colour range is ±700 m. Subtracts the background so only the dynamical deviation shows.
 - **vorticity** (1): relative vorticity ζ. Flat uses centred differences in the fragment shader; sphere reads the ζ diagnostic block (gain 5 saturates at 3e-5 s⁻¹). Indigo is negative ζ, seafoam positive; for f > 0 a positive h bump is anticyclonic and shows indigo.
 - **raw h** (2): `h·gain`, no reference subtracted.
+- **wind speed |u|** (9, sphere): `√(u²+v²)` with 40 m/s mapped to full colour at gain 5 (so a 28 m/s jet is 0.7); gain scales it.
+- **zonal wind u** (10, sphere): signed eastward wind, ±40 m/s at gain 5; westerlies seafoam, easterlies indigo.
 - **h₂ interface** (3), **barotropic vorticity** (4), **baroclinic vorticity ζ₁−ζ₂** (5): flat two-slab only.
 - **tracer q (moisture)** (6): dry = indigo, `q ≥ q_sat,eq` = seafoam at gain 5.
 - **precipitation rate** (7), **accumulated precipitation** (8): dry = ocean blue, bright where it rains.
@@ -259,6 +275,21 @@ Touch is supported. A 30-degree graticule is drawn, fainter when zoomed out. App
 | k_prec (precipitation) | 0–5, step 0.1 | 2.0 | Rain-out rate above 0.9·q_sat |
 | latent heating λ | flat 0–0.1 (step 0.005); sphere 0–1500 m (step 50) | 0 | Units shown in the label; live, no reset; off by default |
 
+### Row 6 — Radiative forcing (sphere only; the controls appear when `forcing` is ticked)
+
+| Control | Range | Default | Notes |
+|---|---|---|---|
+| forcing | checkbox | off | Switches the relaxation + drag on (live, no reset). Hidden on flat. Pair it with the `rest` test case (or a preset) to spin up from nothing |
+| sun | zonal mean / point sun | zonal mean | See "Radiative forcing" above |
+| season (declination) | −30…30°, step 0.5 | 0 | Latitude of the sub-solar point; 0 = equinox, +23.5 = northern summer. Rebuilds the equilibrium live |
+| sun lon | 0–360°E, step 5 | 180 | Point sun only |
+| ΔH (contrast) | 0 … 0.6 × mean depth, step 50 m | 3000 m | Equinox equator-pole equilibrium height contrast; about 9.3 m/s of jet per 1000 m. The slider maximum and the value follow the depth (a smaller depth clamps ΔH and moves the slider; the clamp is also applied by test-case changes and presets) |
+| τ_rad | 0.25–60 days, step 0.25 | 10 | Relaxation time. Short = strong, fast response |
+| τ_drag | 0.25–100 days, step 0.25 | 20 | Wind decay time. **The right end (100) means drag off** (shown as `off`) |
+| couple moisture to temperature | checkbox | off | Only visible with forcing and moisture on; see the moisture section |
+
+Forcing settings persist across `reset`, scheme changes and geometry switches (a reset restarts the state; switching to flat and back keeps them; flat ignores and hides them).
+
 ---
 
 ## Presets
@@ -289,6 +320,15 @@ Each preset sets sliders, scheme, layers, display and gain, and then resets the 
 | `jet instability (Galewsky)` | 80 m/s jet at 45N with a small perturbation: rolls up into vortices by day 4-6 (vorticity view). T42 resolves it coarsely | unperturbed jet height holds to 4.4 m over a day (filter only); eddy vorticity grows ×132 from day 1 to day 6 |
 | `jet instability, both hemispheres` | Galewsky jet mirrored into the south: mirror-image roll-ups | same IC, mirrored |
 | `flow over a mountain (WS5)` | 20 m/s flow hits a 2 km mountain at 30N, 90W: a Rossby wave train spreads downstream (vorticity) | Williamson 5, 15-day numbers above |
+
+The four forcing presets all start from the `rest` test case, set the speed to 4 steps per frame (about 1.7 model days per second, so day 90 takes about a minute) and apply `terrain: false`; each switches forcing on with the values below. Every other preset switches forcing off.
+
+| Preset | What to look for | Numbers |
+|---|---|---|
+| `equinox jets (radiative forcing)` | Map, wind speed (gain 7): two mirror-image westerly jets near 60 N/S grow from nothing; smooth and stable | 5000 m, ΔH 3000, τ 10/20 d; jet 15.6 m/s at day 10, 25.7 at day 30, 28 steady from day 90 |
+| `solstice: one strong winter jet` | Map, wind speed: sun at 23.5 N. One strong jet in the winter (south) hemisphere, almost nothing in the summer one | same defaults; ~52 m/s at 40 S, easterlies < 1 m/s in the summer hemisphere (day 60) |
+| `tidally locked planet (point sun)` | Globe, h anomaly: a fixed sun at 180 E; a warm bright day side, a dark night side and poles, steady in about 10 days; switch to wind speed for the circulation | 1000 m layer, ΔH 600, τ_rad 1 d, τ_drag 5 d (the 5000 m / 10-day defaults give an almost invisible day-night contrast, 5 m between day and night on the equator); h' −150…+265 m, winds up to 41 m/s |
+| `sun-driven moisture (coupled)` | Globe, tracer q: equinox forcing with moisture coupled to the height field; the moist belt follows the warm tropics and dry air sits over the cold poles; try the season slider (the wet belt moves into the summer hemisphere) | defaults + coupling; q after 30 days: tropical plateau, high latitudes dry |
 
 Williamson case 2 is available as a test case (not as a preset) and should look completely steady.
 
@@ -496,6 +536,7 @@ Run from the repo root. Timings are from the machine used for this README.
 | `node tests/camera.test.mjs` | Globe camera maths | < 1 s |
 | `node tests/sphere-ic.test.mjs` | Sphere ICs vs the CPU solver's | < 1 s |
 | `node tests/latent.test.mjs` | Latent-heating source maths | ~2 s |
+| `node tests/forcing.test.mjs [--long]` | Insolation, equilibrium spectrum, relaxation / drag e-folding, mass, stability; `--long` adds the 100-day spin-ups (gradient-wind balance, jet speeds) | ~35 s (`--long` ~4 min more) |
 | `node tests/swe-sphere.test.mjs` | Spherical SWE CPU solver: gravity-wave dispersion, Williamson 2 and 5 (numbers above) | ~50 s |
 | `node tests/sphere-demos.test.mjs [--quick]` | Balanced ICs, R-H drift, Kelvin speed, Galewsky growth, adjustment (preset numbers) | ~60 s (`--quick` skips the multi-day runs) |
 | `node tests/tracer.test.mjs` | Semi-Lagrangian advection (Williamson 1, flat translation), q_sat, moisture budget, mass fixer | ~150 s |
@@ -533,6 +574,8 @@ These pages exercise the real WebGPU code and are served by the dev server. Open
 | `latent-gpu.html` | Latent-heating feedback, flat and sphere | |
 | `globe-gpu.html` | Globe vs map pixel equivalence, seam and pole checks | |
 | `geometry-switch.html` | Flat → sphere → flat leaves flat bit-identical; no buffer leaks | also prints frame timings |
+| `forcing-gpu.html` | Radiative relaxation + drag kernel vs the CPU reference; forcing-off bit-exactness; stability; no leaks | |
+| `forcing-sim.html` | Sim-level forcing (T13c): defaults, enable/disable returns to the unforced trajectory, settings kept across reset / scheme / geometry round trips, DeltaH bound, moisture coupling, 26 switches without leaks | |
 | `moisture-toggle.html` | Moisture off is bit-identical to moisture on with λ = 0; no tracer pass while off | |
 | `sphere-presets.html` | Every preset (both geometries) applies the expected controls and stays finite | embeds the real page |
 | `flat-demos.html` | Flat GFD presets against linear theory; `?only=kelvin` etc. runs one | long (15 checks) |
@@ -560,7 +603,7 @@ These pages exercise the real WebGPU code and are served by the dev server. Open
 ### Known limitations / backlog
 
 - **Flat is linear and will stay so.** A nonlinear flat option is not planned; nonlinear dynamics (instabilities, eddies, steepening) live on the sphere.
-- **No sustained jets or eddies on the sphere (T13, optional, not started).** There is no thermal forcing or friction on the sphere, so a Galewsky jet rolls up and decays, and a resting sphere never develops a thermal-wind jet. A Newtonian relaxation of Φ′ toward a latitude-dependent state plus linear drag (and/or weak stirring) would be needed.
+- **Sustained jets, but no eddies (T13).** With forcing on, a resting sphere spins up broad zonal jets that stay steady. They are stable at the defaults (no weather, no baroclinic or barotropic eddies): getting eddies would need narrower jets (a sharper equilibrium profile, weaker drag) or stirring. The point sun is a frozen day side; the diurnal cycle (moving sun) is planned as T13b. In the single layer the temperature is the height field, with no vertical structure, no albedo and no land/ocean contrast.
 - **Tracer-physics backlog** (from `docs/SPEC-T8-tracers.md`, "Deferred"): better sphere advection accuracy (a longer or decoupled tracer step, a conservative flux-form scheme with polar handling, a less peak-clipping limiter); unify the flat and sphere tracer display mapping; evaporation over land/ocean masks and wind-dependent surface fluxes; humidity-dependent precipitation efficiency, re-evaporation of rain and a heating profile instead of a layer mass source; vertical structure (a two-layer tracer with convergence-driven precipitation); phone profiling of the tracer pass.
 - **The Kelvin wave is faint on the globe at the default gain.** The `Kelvin wave` preset uses a gain of 200 for h (the signal is about 10-13 m on a 500 m layer); raise the gain slider if you build your own variant.
 - **Phone performance is unmeasured.** T42 (8192 cells) was chosen to be lighter than the 256 × 256 flat grid, but there is no phone measurement. Safari and iOS are untested.

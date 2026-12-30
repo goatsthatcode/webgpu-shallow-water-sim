@@ -68,6 +68,21 @@ const lambdaHint   = document.getElementById('lambda-hint');
 
 const moistureCheck = document.getElementById('moisture-check');
 
+// Radiative forcing controls (T13c)
+const forcingCheck   = document.getElementById('forcing-check');
+const fmodeSelect    = document.getElementById('fmode-select');
+const seasonSlider   = document.getElementById('season-slider');
+const seasonVal      = document.getElementById('season-val');
+const sunlonSlider   = document.getElementById('sunlon-slider');
+const sunlonVal      = document.getElementById('sunlon-val');
+const deltahSlider   = document.getElementById('deltah-slider');
+const deltahVal      = document.getElementById('deltah-val');
+const tauradSlider   = document.getElementById('taurad-slider');
+const tauradVal      = document.getElementById('taurad-val');
+const taudragSlider  = document.getElementById('taudrag-slider');
+const taudragVal     = document.getElementById('taudrag-val');
+const coupleCheck    = document.getElementById('couple-check');
+
 const presetSelect = document.getElementById('preset-select');
 const presetLabel  = document.getElementById('preset-label');
 const presetSep    = document.getElementById('preset-sep');
@@ -345,6 +360,9 @@ function applyPresetControls(sim, g, p) {
     const el = document.getElementById(sid);
     if (el) { el.value = v; fire(el, 'input'); }
   }
+  // Forcing (T13c): applied through the sim API (after the depth, which bounds DeltaH), then the controls follow.
+  // A preset without `forcing` switches it off (its other settings stay).
+  setForcingUI(sim, p.forcing ?? { enabled: false });
   if (p.display !== undefined) { displaySelect.value = String(p.display); fire(displaySelect, 'change'); }
   // Explicit gain wins over defaultGainFor(display) (applied by the display change above); without one the
   // display / case default stays.
@@ -391,7 +409,43 @@ function setMoistureUI(sim, on) {
   sim.setMoisture(on);
   refreshDisplayOptions(sim); // drops modes 6-8 while off; sim already fell back to mode 0
   syncGain(sim);
+  syncForcingUI(sim);
+}
+
+// ── Radiative forcing (T13c) ───────────────────────────────────────────────
+// tau_drag slider: the far right end (TAU_DRAG_OFF days) means "drag off" (Infinity).
+const TAU_DRAG_OFF = 100;
+const fmtDays = (d) => (Number.isInteger(d) ? String(d) : d.toFixed(2).replace(/0$/, ''));
+
+// Put the sim's forcing state on the controls: values, DeltaH slider range (0..0.6 x depth, step 50), visibility.
+function syncForcingUI(sim) {
+  const f = sim.forcing;
+  forcingCheck.checked = f.enabled;
+  fmodeSelect.value = f.mode;
+  seasonSlider.value = f.declination;  seasonVal.textContent = f.declination.toFixed(1);
+  sunlonSlider.value = f.subsolarLon;  sunlonVal.textContent = String(Math.round(f.subsolarLon));
+  const maxD = Number.isFinite(sim.maxDeltaH) ? Math.max(50, Math.floor(sim.maxDeltaH / 50) * 50) : 3000;
+  deltahSlider.max = maxD;
+  deltahSlider.value = f.DeltaH;
+  deltahVal.textContent = String(Math.round(f.DeltaH));
+  tauradSlider.value = f.tauRad;       tauradVal.textContent = fmtDays(f.tauRad);
+  taudragSlider.value = Number.isFinite(f.tauDrag) ? f.tauDrag : TAU_DRAG_OFF;
+  taudragVal.textContent = Number.isFinite(f.tauDrag) ? fmtDays(f.tauDrag) : 'off';
+  coupleCheck.checked = sim.coupleMoisture;
   applyHiddenControls(sim);
+}
+
+// Preset / programmatic entry: values in the sim's units (days, degrees, metres; tauDrag Infinity = off).
+function setForcingUI(sim, o) {
+  if (o.mode !== undefined) sim.setForcingMode(o.mode);
+  if (o.declination !== undefined) sim.setDeclination(o.declination);
+  if (o.subsolarLon !== undefined) sim.setSubsolarLon(o.subsolarLon);
+  if (o.DeltaH !== undefined) sim.setDeltaH(o.DeltaH);
+  if (o.tauRad !== undefined) sim.setTauRad(o.tauRad);
+  if (o.tauDrag !== undefined) sim.setTauDrag(o.tauDrag);
+  if (o.couple !== undefined) sim.setCoupleMoisture(o.couple);
+  if (o.enabled !== undefined) sim.setForcingEnabled(o.enabled);
+  syncForcingUI(sim);
 }
 
 function applyGeometryUI(sim) {
@@ -424,6 +478,7 @@ function applyGeometryUI(sim) {
   applyHLabels(sim);
   applyHiddenControls(sim);
   applyViewUI(sim);
+  syncForcingUI(sim);
 }
 
 // View control (geometry.views: sphere map / globe): shown only for geometries that provide views.
@@ -477,6 +532,7 @@ async function main() {
 
   const sim = createSimulation(device, format, undefined, 'sphere');
   simRef = sim;
+  sim.onForcingChange = () => syncForcingUI(sim); // DeltaH clamped by a depth / case change
   if (testParent) window.__app = { sim, device };
 
   for (const id of Object.keys(geometries)) geometrySelect.add(new Option(id, id));
@@ -537,6 +593,7 @@ async function main() {
       sim.setGeometryParam('H-slider', v);
       HVal.textContent = o.fmt(v);
       sim.reset();
+      syncForcingUI(sim); // the DeltaH bound (0.6 x depth) follows the depth
       return;
     }
     const H = parseFloat(HSlider.value);
@@ -611,6 +668,26 @@ async function main() {
 
   moistureCheck.addEventListener('change', () => setMoistureUI(sim, moistureCheck.checked));
 
+  forcingCheck.addEventListener('change', () => { sim.setForcingEnabled(forcingCheck.checked); syncForcingUI(sim); });
+  fmodeSelect.addEventListener('change', () => { sim.setForcingMode(fmodeSelect.value); syncForcingUI(sim); });
+  seasonSlider.addEventListener('input', () => {
+    const v = parseFloat(seasonSlider.value); sim.setDeclination(v); seasonVal.textContent = v.toFixed(1);
+  });
+  sunlonSlider.addEventListener('input', () => {
+    const v = parseFloat(sunlonSlider.value); sim.setSubsolarLon(v); sunlonVal.textContent = String(Math.round(v));
+  });
+  deltahSlider.addEventListener('input', () => {
+    sim.setDeltaH(parseFloat(deltahSlider.value)); deltahVal.textContent = String(Math.round(sim.forcing.DeltaH));
+  });
+  tauradSlider.addEventListener('input', () => {
+    const v = parseFloat(tauradSlider.value); sim.setTauRad(v); tauradVal.textContent = fmtDays(v);
+  });
+  taudragSlider.addEventListener('input', () => {
+    const v = parseFloat(taudragSlider.value), off = v >= TAU_DRAG_OFF;
+    sim.setTauDrag(off ? Infinity : v); taudragVal.textContent = off ? 'off' : fmtDays(v);
+  });
+  coupleCheck.addEventListener('change', () => sim.setCoupleMoisture(coupleCheck.checked));
+
   presetSelect.addEventListener('change', () => { if (presetSelect.value !== CUSTOM_ID) applyPreset(sim, presetSelect.value); });
   // user edits of any preset-settable control (sliders, selects, checkboxes, layer buttons) -> "(custom)"
   const onUserEdit = (e) => {
@@ -647,6 +724,7 @@ async function main() {
     applyHLabels(sim);         // the depth slider is remembered per case (sphere: bump, kelvin)
     applyHiddenControls(sim);  // visibility can depend on the case (sigma: bump; depth: bump, kelvin)
     applyTerrainUI(sim, true); // overlay on by default for cases with topography, checkbox hidden otherwise
+    syncForcingUI(sim);        // DeltaH bound follows the case's mean depth
   });
 
   evapSlider.addEventListener('input', () => {

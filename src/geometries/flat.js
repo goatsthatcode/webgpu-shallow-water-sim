@@ -1,3 +1,4 @@
+import { ALL_FORCING_CONTROLS } from './forcing-controls.js';
 import renderWGSL from '../shaders/render.wgsl?raw';
 import tracerWGSL from '../shaders/tracer.wgsl?raw';
 import { createLaxFriedrichs } from '../schemes/lax-friedrichs.js';
@@ -92,7 +93,7 @@ export function createFlatGeometry(device) {
   const geometry = {
     id: 'flat',
     label: 'flat (torus)',
-    hiddenControls: ['omega-slider'], // sphere-only rotation-rate slider
+    hiddenControls: ['omega-slider', ...ALL_FORCING_CONTROLS], // sphere-only rotation-rate slider and radiative forcing (T13c)
     moistureControls: MOISTURE_CONTROLS, // additionally hidden while the moisture switch is off (sim.hiddenControls)
     moistureModes: MOISTURE_MODES,       // display modes unavailable while it is off
     nx: NX,

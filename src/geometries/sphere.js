@@ -8,6 +8,8 @@ import { createSpectralSWE, SPHERE_EARTH } from '../schemes/spectral-swe.js';
 import { createSweState } from '../swe-state.js';
 import { makeSphereIC, makeCoriolis, TEST_CASES, CASE_DEPTH } from './sphere-ic.js';
 import { MOISTURE_CONTROLS, MOISTURE_MODES } from './moisture.js';
+import { FORCING_DEFAULTS } from '../spectral/forcing.js';
+import { FORCING_CONTROLS } from './forcing-controls.js';
 import { gaussLegendre } from '../spectral/legendre-cpu.js';
 
 // Resolution: change T / NLAT / NLON together (T85 = 85, 128, 256). Requirements:
@@ -31,6 +33,7 @@ const DEFAULT_GAIN = {
   kelvin: { 0: 150, 1: 40, default: 150 },     // 500 m depth: 50 m bump, ~20-26 m Kelvin crest (saturates at 23 m)
   galewsky: { 0: 5, 1: 2, default: 5 },        // jet h drop ~1100 m, |zeta| <= 1.1e-4
   'galewsky-sym': { 0: 5, 1: 2, default: 5 },
+  rest: { 0: 5, 1: 8, default: 5 },            // forced spin-up (T13c): h anomaly +-1000 m, jets 10-50 m/s (modes 9, 10: 40 m/s at gain 5)
 };
 const gainOf = (tc, mode) => { const v = DEFAULT_GAIN[tc] ?? 5; return typeof v === 'number' ? v : (v[mode] ?? v.default); };
 
@@ -41,6 +44,8 @@ const gainOf = (tc, mode) => { const v = DEFAULT_GAIN[tc] ?? 5; return typeof v 
 //   view         'map' | 'globe'      camera { lon, lat, distance } globe camera (deg, distance from centre in radii)
 //   gain         explicit display gain (else defaultGainFor(display))
 //   terrain      true/false: terrain overlay on/off (default: on iff the case has topography)
+//   forcing      radiative forcing settings { enabled, mode, declination (deg), subsolarLon (deg), DeltaH (m), tauRad,
+//                tauDrag (days; Infinity = off), couple } applied after the depth (T13c); presets without it switch forcing off
 //   restoreDefaults  call geometry.restoreDefaults() first (per-case depths back to CASE_DEPTH)
 // Numbers behind the choices: tests/sphere-demos.test.mjs (T11a report).
 const SPEED = 'speed-slider';
@@ -79,6 +84,30 @@ const PRESETS = [
     description: 'A 20 m/s westerly hits a 2 km mountain at 30N, 90W (vorticity): an anticyclone (dark) sits over the mountain and a Rossby wave train spreads downstream (east) and around the globe.',
     testCase: 'ws5', omega: 1, values: { [SPEED]: 4 }, display: 1, moisture: false,
     view: 'globe', camera: { lon: -90, lat: 35, distance: 3.2 } },
+  { id: 'equinox-jets', label: 'equinox jets (radiative forcing)',
+    description: 'Start from rest on a spinning planet and switch the sun on (equinox, day-averaged). The equator heats, the poles cool; rotation turns that temperature difference into a westerly jet in each hemisphere (map view, wind speed: two bright bands near 60 degrees N and S, mirror images; switch to globe to look at one). Jets reach ~15 m/s after 10 model days, ~25 m/s after 30 and settle near 28 m/s by day 60-90 (about a minute of run time at this speed). They are smooth and stable: no eddies in this single layer.',
+    testCase: 'rest', omega: 1, depth: 5000, values: { [SPEED]: 4 }, display: 9, gain: 7, moisture: false, terrain: false,
+    forcing: { enabled: true, mode: 'zonal-mean', declination: 0, subsolarLon: 180, DeltaH: FORCING_DEFAULTS.DeltaH,
+               tauRad: FORCING_DEFAULTS.tauRad / DAY, tauDrag: FORCING_DEFAULTS.tauDrag / DAY, couple: false },
+    view: 'map', camera: { lon: 180, lat: 45, distance: 3.2 } },
+  { id: 'solstice-winter-jet', label: 'solstice: one strong winter jet',
+    description: 'Same forcing with the sun over 23.5 N (northern summer solstice). The summer pole is the warmest place and the winter hemisphere has the big temperature drop, so it gets ONE strong westerly jet (about 45-50 m/s near 40 S after 30-60 model days; map, wind speed); the summer hemisphere stays nearly calm (weak easterlies). Compare with the two equal jets at equinox.',
+    testCase: 'rest', omega: 1, depth: 5000, values: { [SPEED]: 4 }, display: 9, gain: 5, moisture: false, terrain: false,
+    forcing: { enabled: true, mode: 'zonal-mean', declination: 23.5, subsolarLon: 180, DeltaH: FORCING_DEFAULTS.DeltaH,
+               tauRad: FORCING_DEFAULTS.tauRad / DAY, tauDrag: FORCING_DEFAULTS.tauDrag / DAY, couple: false },
+    view: 'map', camera: { lon: 180, lat: -40, distance: 3.2 } },
+  { id: 'tidally-locked', label: 'tidally locked planet (point sun)',
+    description: 'A fixed sun over 180 E on the equator of a shallower (1000 m), quickly relaxing layer (tau_rad 1 day, drag 5 days): a permanent hot day side (h anomaly: bright = warm = deep, about +110 m on the equator against 0 on the night side) and a cold night side and poles. The flow settles within ~10 model days into a steady day-night circulation with up to ~40 m/s winds (switch the display to wind speed). Drag the globe to see the night side. With the default 10-day relaxation on a 5000 m layer the day-night contrast almost vanishes (gravity waves flatten it): try it with the sliders.',
+    testCase: 'rest', omega: 1, depth: 1000, values: { [SPEED]: 4 }, display: 0, gain: 12, moisture: false, terrain: false,
+    forcing: { enabled: true, mode: 'point-sun', declination: 0, subsolarLon: 180, DeltaH: 600,
+               tauRad: 1, tauDrag: 5, couple: false },
+    view: 'globe', camera: { lon: 180, lat: 10, distance: 3.2 } },
+  { id: 'sun-moisture', label: 'sun-driven moisture (coupled)',
+    description: 'Equinox forcing with moisture whose saturation follows the forced temperature (coupling on): air over the warm equatorial belt holds more water, so evaporation and rain concentrate there while the cooler high latitudes stay dry. Tracer q fills in over ~10 model days and follows the warm belt as the height field spins up (~30 days); try the season slider to shift the belt.',
+    testCase: 'rest', omega: 1, depth: 5000, values: { [SPEED]: 4 }, display: 6, moisture: true, terrain: false,
+    forcing: { enabled: true, mode: 'zonal-mean', declination: 0, subsolarLon: 180, DeltaH: FORCING_DEFAULTS.DeltaH,
+               tauRad: FORCING_DEFAULTS.tauRad / DAY, tauDrag: FORCING_DEFAULTS.tauDrag / DAY, couple: true },
+    view: 'globe', camera: { lon: 180, lat: 20, distance: 3.2 } },
 ];
 
 // Sphere geometry: single-layer shallow water on a rotating sphere, SI units, spectral solver.
@@ -143,7 +172,7 @@ export function createSphereGeometry(device) {
     dt: DT,
     aspect: 2,
     supportsTracer: true,
-    tracer: { wgsl: tracerSphereWGSL, rateScale: 1 / TRACER_RATE_UNIT, radius: a, table: tracerGrid.rowTable, rowInfo: rowInfoF32(sphereRows(tracerGrid)) }, // Tproxy cos(2 phi), Gaussian weights
+    tracer: { coupling: true, wgsl: tracerSphereWGSL, rateScale: 1 / TRACER_RATE_UNIT, radius: a, table: tracerGrid.rowTable, rowInfo: rowInfoF32(sphereRows(tracerGrid)) }, // Tproxy cos(2 phi), Gaussian weights
     get defaultGain() { return gainOf(testCase, 0); },
     // Per display mode: SWE views follow the test case, moisture views (6 q, 7 precip rate, 8 accumulated
     // precip) use the shared normalisation (gain 5 = full range, see render-sphere.wgsl).
@@ -173,6 +202,8 @@ export function createSphereGeometry(device) {
     // second sphere scheme exists. sigma only acts on the bump IC, the depth slider on bump and kelvin.
     moistureControls: MOISTURE_CONTROLS, // additionally hidden while the moisture switch is off (sim.hiddenControls)
     moistureModes: MOISTURE_MODES,       // display modes unavailable while it is off
+    forcingControls: FORCING_CONTROLS,   // radiative forcing UI (T13c); sim.hiddenControls hides the sub-controls while it is off
+    get meanDepth() { return meanDepth; }, // area-mean h of the current IC (m); bounds DeltaH <= 0.6 x it (sim.js)
     get hiddenControls() {
       const hide = [
         'H2-slider', 'gp-slider', 'f-slider', 'beta-slider', 'Aeq-slider', 'tau-slider',
@@ -207,6 +238,8 @@ export function createSphereGeometry(device) {
       { value: '0', text: 'h anomaly (h − mean depth)' },
       { value: '1', text: 'vorticity ζ' },
       { value: '2', text: 'raw h' },
+      { value: '9', text: 'wind speed |u| (40 m/s at gain 5)' },
+      { value: '10', text: 'zonal wind u (± 40 m/s at gain 5)' },
       { value: '6', text: 'tracer q (moisture)' },
       { value: '7', text: 'precipitation rate' },
       { value: '8', text: 'accumulated precipitation' },

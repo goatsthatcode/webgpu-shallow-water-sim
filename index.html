@@ -229,6 +229,55 @@
     </label>
   </div>
 
+  <!-- Row 6: radiative forcing (sphere only; the sub-controls show while "forcing" is on, see main.js / sim.hiddenControls) -->
+  <div class="controls-row">
+    <label id="forcing-label" title="Radiative forcing (sphere): the layer relaxes toward a height field set by the sunlight (warm where the sun is high, cold where it is low), and the wind is slowly damped. From rest this spins up zonal jets. Off: the plain free shallow-water model.">
+      <input type="checkbox" id="forcing-check"> forcing
+    </label>
+    <span class="dim">|</span>
+    <label id="fmode-label" title="Where the sun shines. Zonal mean: the day-averaged sunlight of a spinning planet, the same at every longitude (gives Earth-like jets). Point sun: a fixed sun over one spot, a permanent hot day side and cold night side (tidally locked planet).">
+      sun
+      <select id="fmode-select">
+        <option value="zonal-mean">zonal mean (spinning)</option>
+        <option value="point-sun">point sun (locked)</option>
+      </select>
+    </label>
+    <span class="dim">|</span>
+    <label id="season-label" title="Season: latitude of the sun at noon, from -30 (southern summer) to +30 degrees (northern summer); 0 = equinox. At the solstice the winter hemisphere gets one strong jet.">
+      season <span class="hint">(declination, °)</span>
+      <input type="range" id="season-slider" min="-30" max="30" step="0.5" value="0" style="width:90px">
+      <span class="val" id="season-val">0.0</span>
+    </label>
+    <span class="dim">|</span>
+    <label id="sunlon-label" title="Longitude of the point sun (degrees east, 0..360). Only for the point-sun mode.">
+      sun lon <span class="hint">(°E)</span>
+      <input type="range" id="sunlon-slider" min="0" max="360" step="5" value="180" style="width:90px">
+      <span class="val" id="sunlon-val">180</span>
+    </label>
+    <span class="dim">|</span>
+    <label id="deltah-label" title="Strength of the heating: the equilibrium height difference (m) between the warmest and coldest places at equinox (equator minus pole). About 9 m/s of jet per 1000 m. Limited to 0.6 x the mean depth so the layer never empties.">
+      ΔH <span class="hint">(contrast, m)</span>
+      <input type="range" id="deltah-slider" min="0" max="3000" step="50" value="3000" style="width:90px">
+      <span class="val" id="deltah-val">3000</span>
+    </label>
+    <span class="dim">|</span>
+    <label id="taurad-label" title="Radiative relaxation time (days): how fast the height field is pulled toward the sun-driven equilibrium. Short = strong, fast response.">
+      τ<sub>rad</sub> <span class="hint">(days)</span>
+      <input type="range" id="taurad-slider" min="0.25" max="60" step="0.25" value="10" style="width:90px">
+      <span class="val" id="taurad-val">10</span>
+    </label>
+    <span class="dim">|</span>
+    <label id="taudrag-label" title="Linear drag time (days): the wind decays e-fold in this time (surface friction). Short drag = weaker jets. The slider's far right end (100) switches the drag off.">
+      τ<sub>drag</sub> <span class="hint">(days, 100 = off)</span>
+      <input type="range" id="taudrag-slider" min="0.25" max="100" step="0.25" value="20" style="width:90px">
+      <span class="val" id="taudrag-val">20</span>
+    </label>
+    <span class="dim">|</span>
+    <label id="couple-label" title="Moisture follows the temperature: the saturation humidity uses the forced, evolving temperature (the height field) instead of a fixed warm-equator profile, so evaporation and rain follow the warm belt as the sun moves. Needs moisture on.">
+      <input type="checkbox" id="couple-check"> couple moisture to temperature
+    </label>
+  </div>
+
   <script type="module" src="/src/main.js"></script>
 </body>
 </html>

@@ -42,7 +42,17 @@ check('bump: f = 2 Omega sin(phi) (row 63 ~ north)', Math.abs(blk(5)[63 * nlon] 
 const { mu, w } = gaussLegendre(nlat);
 const areaMean = (x) => { let m = 0; for (let j = 0; j < nlat; j++) for (let i = 0; i < nlon; i++) m += w[j] * x[j * nlon + i] / nlon; return m; };
 const fStd = (sc = 1) => { const f = new Float32Array(ng); for (let j = 0; j < nlat; j++) f.fill(2 * EARTH.Omega * sc * mu[j], j * nlon, (j + 1) * nlon); return f; };
-check('TEST_CASES lists 8 cases (4 old + 4 demos)', Math.abs(TEST_CASES.length - 8), 0);
+check('TEST_CASES lists 9 cases (4 old + 4 demos + rest)', Math.abs(TEST_CASES.length - 9), 0);
+{ // 'rest' (T13c): uniform depth CASE_DEPTH.rest (or the depth option), no flow, no terrain, f = 2 Omega sin(phi)
+  const ic = makeSphereIC('rest', { nlat, nlon }), blk = (k) => ic.data.subarray(k * ng, (k + 1) * ng);
+  const f = fStd(1);
+  let dh = 0; for (let k = 0; k < ng; k++) dh = Math.max(dh, Math.abs(blk(0)[k] - CASE_DEPTH.rest));
+  check('rest: h = CASE_DEPTH.rest (5000) everywhere, mean depth', dh + Math.abs(ic.meanDepth - 5000), 1e-9);
+  check('rest: u = v = 0, h_s = 0, block 3 = 0', Math.max(maxabs(blk(1)), maxabs(blk(2)), maxabs(blk(3)), maxabs(blk(4))), 0);
+  let df = 0; for (let k = 0; k < ng; k++) df = Math.max(df, Math.abs(blk(5)[k] - f[k]));
+  check('rest: f = 2 Omega sin(phi)', df, 1e-12);
+  check('rest: depth option', Math.abs(makeSphereIC('rest', { nlat, nlon, depth: 3000 }).meanDepth - 3000), 1e-9);
+}
 for (const id of ['rh4', 'kelvin', 'galewsky', 'galewsky-sym']) {
   const ic = makeSphereIC(id, { nlat, nlon }), blk = (k) => ic.data.subarray(k * ng, (k + 1) * ng);
   check(`${id}: block 3 = h_s = 0, all finite`, Math.max(maxabs(blk(3)), maxabs(blk(4)), ic.data.every(Number.isFinite) ? 0 : 1), 0);

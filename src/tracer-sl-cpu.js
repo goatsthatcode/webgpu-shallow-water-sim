@@ -243,14 +243,14 @@ export function cubicSphere(G, q, lam, phi) {
 
 // One sphere step. u, v in m/s (nlat*nlon, row-major, j = 0 south), dt in s, a in m.
 // sources: { k_evap, k_prec, q_sat, rateScale } or null; fixer: area-weighted (Gaussian weights).
-export function sphereStep(G, q, u, v, { dt, a, sources = null, fixer = false, diag = null }) {
+export function sphereStep(G, q, u, v, { dt, a, sources = null, fixer = false, diag = null, Tcell = null }) {
   const { nlat, nlon } = G;
   const adv = new Float64Array(nlat * nlon);
   for (let j = 0; j < nlat; j++) for (let i = 0; i < nlon; i++) {
     const d = sphereDeparture(G, u, v, dt, a, i, j);
     adv[j * nlon + i] = cubicSphere(G, q, d.lam, d.phi).val;
   }
-  return finishStep(sphereRows(G), nlon, nlat, q, adv, { sources, fixer, dt, diag });
+  return finishStep(sphereRows(G), nlon, nlat, q, adv, { sources, fixer, dt, diag, Tcell });
 }
 
 // Area integral over the sphere (unit sphere / 4 pi): Gaussian weights sum to 1 over latitude.
