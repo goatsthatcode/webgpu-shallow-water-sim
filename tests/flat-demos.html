@@ -1,0 +1,12 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>flat-demos</title>
+<style>body{font:13px monospace;background:#111;color:#ddd;padding:12px}pre{white-space:pre-wrap}</style></head>
+<body>
+<h3>Flat GFD demo presets: verification (T11b)</h3>
+<p>For each flat GFD preset (gravity-waves, geostrophic-adjustment, equatorial-kelvin, rossby-waves) builds the sim from
+ the preset values, runs it headless and checks the physics against linear theory. Query: <code>only=gravity|adjust|kelvin|rossby</code>,
+ <code>explore=1</code> plus slider-style keys (f, beta, H, sigma, tau, nu4, scheme, steps, every) for a raw run that prints diagnostics.
+ See tests/flat-demos.js.</p>
+<pre id="out">running...</pre>
+<script type="module" src="./flat-demos.js"></script>
+</body></html>

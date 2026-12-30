@@ -15,7 +15,8 @@ const PRESETS = [
     values: { 'f-slider': 0, 'beta-slider': 0, 'Aeq-slider': 0.3, 'tau-slider': 300, 'H-slider': 0.25, 'H2-slider': 0.25,
               'gp-slider': 0.02, 'nu4-slider': 0.01, 'evap-slider': 0.01, 'prec-slider': 2, 'qsat-slider': 1,
               'sigma-slider': 0.1, 'speed-slider': 2, 'lambda-slider': 0 },
-    scheme: 'lax-friedrichs', layers: 2, display: 0, moisture: true },
+    scheme: 'lax-friedrichs', layers: 2, display: 0, moisture: true,
+    description: 'The page\'s initial state: a thermal-relaxation setup (A_eq 0.3, tau 300) with the moisture tracer, Lax-Friedrichs, two layers and no rotation. Press play to watch the bump radiate gravity waves while the equatorial warm band relaxes back.' },
   // Plain shallow-water toy (T12): one layer, no moisture (no tracer / precipitation work at all, no latent
   // heating), RK4 (4th order: least numerical damping, so gravity-wave rings and the adjusted rotating flow
   // stay crisp; LF visibly smears them), weak rotation f = 0.02 (deformation radius sqrt(H)/f = 25 cells, a
@@ -24,7 +25,8 @@ const PRESETS = [
   { id: 'basic-swe', label: 'basic SWE (1 layer, no moisture)',
     values: { 'f-slider': 0.02, 'beta-slider': 0, 'Aeq-slider': 0, 'tau-slider': 1500, 'H-slider': 0.25,
               'nu4-slider': 0.01, 'sigma-slider': 0.1, 'speed-slider': 4, 'lambda-slider': 0 },
-    scheme: 'rk4', layers: 1, display: 0, moisture: false },
+    scheme: 'rk4', layers: 1, display: 0, moisture: false,
+    description: 'Plain one-layer shallow water: weak rotation (f 0.02, deformation radius about 25 cells), no moisture, RK4. Gravity-wave rings spread out and a geostrophically adjusted core stays behind; raise f to shrink the core, raise H to speed the rings up.' },
   // The flat model is LINEAR (no self-advection), so its flow never stirs by itself: this preset starts from
   // a wide (sigma 0.2), geostrophically adjusted height bump (small H: deformation radius ~ 9 cells, bump
   // ~ 50) that stays put for a long time (tau 1500, f-plane + a little beta), so its rotating flow winds
@@ -34,7 +36,29 @@ const PRESETS = [
     values: { 'f-slider': 0.03, 'beta-slider': 0.002, 'Aeq-slider': 0.3, 'tau-slider': 1500, 'H-slider': 0.08, 'H2-slider': 0.08,
               'gp-slider': 0.02, 'nu4-slider': 0.01, 'evap-slider': 0.003, 'prec-slider': 2, 'qsat-slider': 1,
               'sigma-slider': 0.2, 'speed-slider': 10, 'lambda-slider': 0 },
-    scheme: 'rk4', layers: 2, display: 6, moisture: true },
+    scheme: 'rk4', layers: 2, display: 6, moisture: true,
+    description: 'Two layers with moisture: a wide, balanced height bump on a weak beta-plane whose rotating flow winds the equatorial moisture band into filaments and spirals. k_evap sets how fast the band refills, lambda (latent heating) feeds precipitation back on the flow.' },
+  // GFD demos (T11b)
+  { id: 'gravity-waves', label: 'gravity waves (no rotation)',
+    values: { 'f-slider': 0, 'beta-slider': 0, 'Aeq-slider': 0, 'tau-slider': 2000, 'H-slider': 0.25,
+              'nu4-slider': 0.01, 'sigma-slider': 0.1, 'speed-slider': 4, 'lambda-slider': 0 },
+    scheme: 'rk4', layers: 1, display: 2, gain: 3, moisture: false,
+    description: 'Non-rotating shallow water: the Gaussian bump splits into an outward ring of gravity waves travelling at c = sqrt(H) = 0.5 cells per time unit, which wraps around the periodic domain and interferes with itself. H sets the speed; try Lax-Friedrichs to see the ring smear.' },
+  { id: 'geostrophic-adjustment', label: 'geostrophic adjustment',
+    values: { 'f-slider': 0.05, 'beta-slider': 0, 'Aeq-slider': 0, 'tau-slider': 2000, 'H-slider': 0.25,
+              'nu4-slider': 0.01, 'sigma-slider': 0.1, 'speed-slider': 5, 'lambda-slider': 0 },
+    scheme: 'rk4', layers: 1, display: 1, gain: 30, moisture: false,
+    description: 'With rotation the bump radiates a gravity-wave ring but leaves a balanced vortex at its centre (vorticity shown), of radius L_R = sqrt(H)/f = 10 cells. A bump wider than L_R keeps most of its height; a narrow one (smaller sigma, or larger f) mostly radiates away.' },
+  { id: 'equatorial-kelvin', label: 'equatorial Kelvin wave (beta-plane)',
+    values: { 'f-slider': 0, 'beta-slider': 0.004, 'Aeq-slider': 0, 'tau-slider': 2000, 'H-slider': 0.25,
+              'nu4-slider': 0.01, 'sigma-slider': 0.05, 'speed-slider': 10, 'lambda-slider': 0 },
+    scheme: 'rk4', layers: 1, display: 2, gain: 3, moisture: false,
+    description: 'f = beta*y vanishes on the middle row (the equator), where the bump sits. An eastward Kelvin wave runs along the equator at c = 0.5, trapped within sqrt(c/beta) = 11 cells and wrapping around the periodic x axis in about 1300 steps, while slower waves go west. Larger beta tightens the trapping.' },
+  { id: 'rossby-waves', label: 'Rossby waves (mid-latitude beta-plane)',
+    values: { 'f-slider': 0.15, 'beta-slider': 0.002, 'Aeq-slider': 0, 'tau-slider': 2000, 'H-slider': 0.5,
+              'nu4-slider': 0.01, 'sigma-slider': 0.1, 'speed-slider': 10, 'lambda-slider': 0 },
+    scheme: 'rk4', layers: 1, display: 0, gain: 3, moisture: false,
+    description: 'Mid-latitude beta-plane (f 0.15, L_R = 4.7 cells): the adjusted bump (h anomaly) drifts steadily WEST, about 30 cells by t = 800, because long Rossby waves travel at beta/(k^2 + L_R^-2), with a train of weaker waves trailing it. Larger beta, or larger H or smaller f (bigger L_R), speeds the westward drift.' },
 ];
 
 const NX = 256;
