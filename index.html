@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>WebGPU Shallow Water</title>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -10,7 +11,9 @@
       display: flex; flex-direction: column; align-items: center; justify-content: center;
       min-height: 100vh; font-family: monospace; color: #aaa; gap: 8px; padding: 16px 0;
     }
-    canvas { display: block; border: 1px solid #222; }
+    canvas { display: block; border: 1px solid #222; max-width: 100%; height: auto; }
+    canvas.camera-view { cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
+    canvas.camera-view:active { cursor: grabbing; }
     #status { font-size: 12px; color: #555; }
 
     .controls-row {
@@ -32,8 +35,9 @@
     button.layer-active { border-color: #3af; color: #3af; }
     select { background: #111; border: 1px solid #444; color: #aaa; font-family: monospace; font-size: 13px; padding: 3px 6px; border-radius: 3px; cursor: pointer; }
     select:hover { border-color: #3af; }
+    .geo-hidden { display: none !important; } /* control hidden by the active geometry */
   </style>
-  <script type="module" crossorigin src="/webgpu-shallow-water-sim/assets/index-J2ekq040.js"></script>
+  <script type="module" crossorigin src="/webgpu-shallow-water-sim/assets/index-CFYejQV-.js"></script>
 </head>
 <body>
   <canvas id="canvas" width="700" height="700"></canvas>
@@ -52,6 +56,21 @@
     <button id="reset-btn">reset</button>
     <span class="dim">|</span>
     <label>
+      geometry
+      <select id="geometry-select"></select>
+    </label>
+    <span class="dim">|</span>
+    <label id="case-label" style="display:none" title="Initial condition (sphere only). Changing it resets. WS2/WS5 are Williamson et al. (1992) cases 2 and 5; the bump case uses the sigma slider for its width.">
+      test case
+      <select id="case-select"></select>
+    </label>
+    <span class="dim" id="case-sep" style="display:none">|</span>
+    <label id="preset-label" style="display:none" title="Parameter presets for this geometry. Applying one sets the sliders, scheme, layers and display, then resets the run.">
+      preset
+      <select id="preset-select"></select>
+    </label>
+    <span class="dim" id="preset-sep" style="display:none">|</span>
+    <label>
       scheme
       <select id="scheme-select">
         <option value="lax-friedrichs">Lax-Friedrichs (1st order)</option>
@@ -59,9 +78,11 @@
       </select>
     </label>
     <span class="dim">|</span>
-    layers
-    <button id="layer1-btn">1-slab</button>
-    <button id="layer2-btn" class="layer-active">2-slab</button>
+    <span id="layers-group" style="display:contents">
+      layers
+      <button id="layer1-btn">1-slab</button>
+      <button id="layer2-btn" class="layer-active">2-slab</button>
+    </span>
   </div>
 
   <!-- Row 2: physics -->
@@ -74,16 +95,22 @@
     <span class="dim">|</span>
     <label id="h1-label-el" title="Mean depth of upper layer. Barotropic wave speed c=√(g·(H₁+H₂)).">
       <span id="h1-name">H₁</span> <span class="hint" id="h1-hint">(upper depth)</span>
-      <input type="range" id="H-slider" min="0.02" max="1.0" step="0.02" value="0.25" style="width:110px">
+      <input type="range" id="H-slider" min="0.02" max="1.0" step="0.01" value="0.25" style="width:110px">
       <span class="val" id="H-val">0.25</span>
       <span class="dim" id="c1-display" style="display:none">c=<span id="c1-val">0.50</span></span>
     </label>
     <span class="dim" id="h2-sep">|</span>
     <label id="h2-label" title="Mean depth of lower layer.">
       H₂ <span class="hint">(lower depth)</span>
-      <input type="range" id="H2-slider" min="0.02" max="1.0" step="0.02" value="0.25" style="width:110px">
+      <input type="range" id="H2-slider" min="0.02" max="1.0" step="0.01" value="0.25" style="width:110px">
       <span class="val" id="H2-val">0.25</span>
       <span class="dim">c<sub>bt</sub>=<span id="cbt-val">0.71</span></span>
+    </label>
+    <span class="dim">|</span>
+    <label title="Rotation rate in units of Earth's. Rewrites the Coriolis grid live; the run is not reset, so you can watch geostrophic adjustment change.">
+      Ω <span class="hint">(rotation, × Earth)</span>
+      <input type="range" id="omega-slider" min="0" max="3" step="0.05" value="1" style="width:110px">
+      <span class="val" id="omega-val">1.00</span>
     </label>
     <span class="dim">|</span>
     <label title="Coriolis parameter f. L_R = c/f is the Rossby deformation radius.">
@@ -96,6 +123,11 @@
 
   <!-- Row 3: display -->
   <div class="controls-row">
+    <label id="view-label" style="display:none" title="Sphere only. map: equirectangular projection; globe: 3D globe (drag to rotate, wheel or pinch to zoom, double-click / double-tap to reset). Same data, display modes and gain; the simulation keeps running.">
+      view
+      <select id="view-select"></select>
+    </label>
+    <span class="dim" id="view-sep" style="display:none">|</span>
     <label>
       display
       <select id="display-select">
@@ -106,13 +138,22 @@
         <option value="4">barotropic vorticity</option>
         <option value="5">baroclinic vorticity (ζ₁−ζ₂)</option>
         <option value="6">tracer q (moisture)</option>
+        <option value="7">precipitation rate</option>
+        <option value="8">accumulated precipitation</option>
       </select>
     </label>
     <span class="dim">|</span>
-    <label title="Colormap gain. Boost to see low-amplitude features like Rossby waves.">
+    <label title="Colormap gain. Boost to see low-amplitude features like Rossby waves. Resets to a readable default when the display mode changes.">
       gain
       <input type="range" id="gain-slider" min="1" max="40" step="1" value="5" style="width:110px">
       <span class="val" id="gain-val">5</span>
+    </label>
+    <span class="dim" id="smooth-sep" style="display:none">|</span>
+    <label id="smooth-label" style="display:none" title="Bilinear interpolation of the raw fields between grid points (removes the blocky look; the map's default is off, the globe's on).">
+      <input type="checkbox" id="smooth-check"> smooth
+    </label>
+    <label id="rotate-label" style="display:none" title="Slowly spin the globe (8 degrees per second).">
+      <input type="checkbox" id="rotate-check"> auto-rotate
     </label>
   </div>
 
@@ -152,24 +193,32 @@
 
   <!-- Row 5: tracer / moisture -->
   <div class="controls-row">
-    moisture
-    <span class="dim">|</span>
-    <label title="Evaporation rate. Sets the moisture source at the equator — larger E means faster build-up.">
-      E <span class="hint">(evap)</span>
-      <input type="range" id="evap-slider" min="0" max="0.01" step="0.001" value="0.005" style="width:90px">
-      <span class="val" id="evap-val">0.002</span>
+    <label id="moisture-toggle-label" title="Moisture on/off. On: the passive moisture tracer (evaporation, precipitation, mass fixer) runs every step and the moisture controls and display modes are available. Off: no tracer work at all, the moisture controls and displays are hidden and latent heating is inactive (plain shallow water, identical to moisture on with lambda = 0). Turning it back on starts from dry air (the tracer, precipitation and accumulation fields are zeroed). Kept when switching geometry.">
+      <input type="checkbox" id="moisture-check" checked> moisture
     </label>
     <span class="dim">|</span>
-    <label title="Saturation humidity. Moisture above q_sat precipitates at rate k.">
-      q<sub>sat</sub>
+    <label id="evap-label" title="Evaporation rate: moisture relaxes toward saturation, E = k_evap (q_sat - q). Raise it to moisten the air faster.">
+      k<sub>evap</sub> <span class="hint" id="evap-hint">(evaporation)</span>
+      <input type="range" id="evap-slider" min="0" max="0.05" step="0.001" value="0.01" style="width:90px">
+      <span class="val" id="evap-val">0.010</span>
+    </label>
+    <span class="dim">|</span>
+    <label title="Saturation humidity scale q_sat: q_sat(T) = q_sat * exp(T), about 7x larger at the equator than at the poles. Warm air holds more moisture, and moisture above 0.9 q_sat rains out.">
+      q<sub>sat</sub> <span class="hint">(saturation)</span>
       <input type="range" id="qsat-slider" min="0.1" max="2.0" step="0.1" value="1.0" style="width:90px">
       <span class="val" id="qsat-val">1.0</span>
     </label>
     <span class="dim">|</span>
-    <label title="Precipitation rate coefficient k. Higher = faster rain-out above q_sat.">
-      k <span class="hint">(prec rate)</span>
+    <label id="prec-label" title="Precipitation rate: moisture above 0.9 q_sat is removed at P = k_prec (q - 0.9 q_sat). Higher means faster rain-out.">
+      k<sub>prec</sub> <span class="hint" id="prec-hint">(precipitation)</span>
       <input type="range" id="prec-slider" min="0" max="5" step="0.1" value="2.0" style="width:90px">
-      <span class="val" id="prec-val">1.0</span>
+      <span class="val" id="prec-val">2.0</span>
+    </label>
+    <span class="dim">|</span>
+    <label id="lambda-label" title="Latent-heating feedback: where it rains, the condensed moisture adds depth to the active layer (upper layer h₁ on flat, the fluid depth on the sphere), dh/dt = λ (P − mean P). The global mean is subtracted, so the mean depth does not drift. 0 = off (passive moisture). Large values give a runaway moist feedback; the slider range is half of the largest value that stayed well-behaved in long test runs.">
+      latent heating λ <span class="hint" id="lambda-hint">(depth per unit q)</span>
+      <input type="range" id="lambda-slider" min="0" max="0.1" step="0.005" value="0" style="width:90px">
+      <span class="val" id="lambda-val">0</span>
     </label>
   </div>
 
