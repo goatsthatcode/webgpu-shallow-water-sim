@@ -6,7 +6,7 @@ import { sphereGrid } from '../tracer-sl-cpu.js';
 import { sphereRows, rowInfoF32 } from '../tracer-physics.js';
 import { createSpectralSWE, SPHERE_EARTH } from '../schemes/spectral-swe.js';
 import { createSweState } from '../swe-state.js';
-import { makeSphereIC, makeCoriolis, TEST_CASES } from './sphere-ic.js';
+import { makeSphereIC, makeCoriolis, TEST_CASES, CASE_DEPTH } from './sphere-ic.js';
 import { MOISTURE_CONTROLS, MOISTURE_MODES } from './moisture.js';
 import { gaussLegendre } from '../spectral/legendre-cpu.js';
 
@@ -21,9 +21,63 @@ const DAY = 86400;
 // Tracer source rates (k_evap, k_prec sliders) are per model hour on the sphere: k_prec*dt stays
 // <= 5*600/3600 = 0.83 over the slider range, so the explicit precipitation sink stays monotone.
 const TRACER_RATE_UNIT = 3600; // s
-// Default display gain per test case (set by sim on geometry switch / case change). The bump's
-// anomaly decays to a few tens of metres within ~2 days, invisible at the WS5-tuned gain 5.
-const DEFAULT_GAIN = { bump: 25, ws2: 5, 'ws2-tilt': 5, ws5: 5 };
+// Default display gain per test case (set by sim on geometry switch / case change / display change):
+// a number (all SWE modes) or { mode: gain, default } per display mode. The bump's anomaly decays to a
+// few tens of metres within ~2 days, invisible at the WS5-tuned gain 5. Colour saturation at gain G:
+// h anomaly 700 m x 5/G, vorticity 3e-5 /s x 5/G (sphere-display.wgsl). Tuned from screenshots (T11a).
+const DEFAULT_GAIN = {
+  bump: 25, ws2: 5, 'ws2-tilt': 5, ws5: 5,
+  rh4: { 0: 5, 1: 2, default: 5 },             // h anomaly -810..+540 m, |zeta| <= ~1e-4
+  kelvin: { 0: 200, 1: 40, default: 200 },     // 500 m depth: 25 m bump, ~10-13 m Kelvin crest (saturates at 17.5 m)
+  galewsky: { 0: 5, 1: 2, default: 5 },        // jet h drop ~1100 m, |zeta| <= 1.1e-4
+  'galewsky-sym': { 0: 5, 1: 2, default: 5 },
+};
+const gainOf = (tc, mode) => { const v = DEFAULT_GAIN[tc] ?? 5; return typeof v === 'number' ? v : (v[mode] ?? v.default); };
+
+// Sphere presets (T11a), applied by main.js applyPreset: same schema as flat.js PRESETS plus
+//   description  one line "what to look for" shown under the preset menu
+//   testCase     sphere test case (set first; resets)        omega  rotation slider (x Earth)
+//   depth        H slider = resting depth of bump / kelvin   sigma  bump width slider
+//   view         'map' | 'globe'      camera { lon, lat, distance } globe camera (deg, distance from centre in radii)
+//   gain         explicit display gain (else defaultGainFor(display))
+//   restoreDefaults  call geometry.restoreDefaults() first (per-case depths back to CASE_DEPTH)
+// Numbers behind the choices: tests/sphere-demos.test.mjs (T11a report).
+const SPEED = 'speed-slider';
+const PRESETS = [
+  { id: 'default', label: 'default',
+    description: 'Page start state: height bump at 30N on a resting rotating sphere, moisture on.',
+    restoreDefaults: true, testCase: 'bump', omega: 1, depth: 5960, sigma: 0.1,
+    values: { [SPEED]: 2, 'evap-slider': 0.01, 'prec-slider': 2, 'qsat-slider': 1, 'lambda-slider': 0 },
+    display: 0, moisture: true, view: 'globe', camera: { lon: 0, lat: 20, distance: 3.2 } },
+  { id: 'rossby-wave', label: 'Rossby wave (Rossby-Haurwitz R=4)',
+    description: 'Four highs and four lows drift WEST at ~22 deg/day (theory 24 for a rigid lid; the free surface slows it ~7%): a full lap in ~16 days. The pattern itself is a steady wave, not advected by the wind.',
+    testCase: 'rh4', omega: 1, values: { [SPEED]: 4 }, display: 0, moisture: false,
+    view: 'globe', camera: { lon: 180, lat: 50, distance: 3.2 } },
+  { id: 'kelvin-wave', label: 'Kelvin wave (equator, 500 m)',
+    description: 'An equatorial bump splits: a Kelvin wave runs EAST along the equator at sqrt(gH) = 70 m/s (one lap in ~6.6 days), slower Rossby waves (two off-equator lobes) drift west at ~1/3 of that.',
+    testCase: 'kelvin', omega: 1, depth: 500, values: { [SPEED]: 2 }, display: 0, moisture: false,
+    view: 'globe', camera: { lon: 180, lat: 0, distance: 3.2 } },
+  { id: 'adjustment-small', label: 'adjustment: small bump (radiates away)',
+    description: 'Bump much smaller than the deformation radius (r0 640 km vs L_R 3300 km): it collapses into gravity waves and almost nothing (~1%) stays. Compare with "adjustment: large bump".',
+    testCase: 'bump', omega: 1, depth: 5960, sigma: 0.05, values: { [SPEED]: 1 }, display: 0, gain: 25, moisture: false,
+    view: 'globe', camera: { lon: 180, lat: 30, distance: 3.2 } },
+  { id: 'adjustment-large', label: 'adjustment: large bump (stays, geostrophic)',
+    description: 'Bump much larger than the deformation radius (r0 2550 km vs L_R 960 km at 500 m depth): a weak ring of gravity waves leaves, ~55% of the bump stays as a balanced anticyclone that slowly drifts west. Set Omega to 0 to see it all radiate away.',
+    testCase: 'bump', omega: 1, depth: 500, sigma: 0.2, values: { [SPEED]: 2 }, display: 0, gain: 15, moisture: false,
+    view: 'globe', camera: { lon: 160, lat: 30, distance: 3.2 } },
+  { id: 'jet-instability', label: 'jet instability (Galewsky)',
+    description: 'An 80 m/s jet at 45N with a small bump on it: the wave grows and rolls up into a chain of vortices by day 4-6 (vorticity). T42 resolves the roll-up only coarsely.',
+    testCase: 'galewsky', omega: 1, values: { [SPEED]: 4 }, display: 1, moisture: false,
+    view: 'globe', camera: { lon: 90, lat: 55, distance: 3.0 } },
+  { id: 'jets-both', label: 'jet instability, both hemispheres',
+    description: 'The Galewsky jet mirrored into the south: two jets roll up as mirror images (vorticity has opposite sign in the south).',
+    testCase: 'galewsky-sym', omega: 1, values: { [SPEED]: 4 }, display: 1, moisture: false,
+    view: 'globe', camera: { lon: 90, lat: 0, distance: 3.2 } },
+  { id: 'mountain', label: 'flow over a mountain (WS5)',
+    description: 'A 20 m/s westerly hits a 2 km mountain at 30N, 90W (vorticity): an anticyclone (dark) sits over the mountain and a Rossby wave train spreads downstream (east) and around the globe.',
+    testCase: 'ws5', omega: 1, values: { [SPEED]: 4 }, display: 1, moisture: false,
+    view: 'globe', camera: { lon: -90, lat: 35, distance: 3.2 } },
+];
 
 // Sphere geometry: single-layer shallow water on a rotating sphere, SI units, spectral solver.
 // Same geometry interface as flat.js, plus the optional members used by sim.js / main.js:
@@ -38,7 +92,9 @@ const DEFAULT_GAIN = { bump: 25, ws2: 5, 'ws2-tilt': 5, ws5: 5 };
 //   sliders             { id: {min,max,step,value,name,hint,title,fmt,set(v)} } re-purposes existing
 //                       sliders (H -> mean depth) and drives geometry-only ones (omega-slider);
 //                       sim.setGeometryParam(id, v) calls set(v) then scheme.refreshCoriolis?.()
-//   defaultGainFor(mode) / moistureUnit / presets   per-mode default gain, rate unit text, preset list (see flat.js)
+//   defaultGainFor(mode) / moistureUnit / presets   per-mode default gain, rate unit text, preset list (see PRESETS)
+//   gainRange           { min, max } of the gain slider while active (main.js; default = the page's 1..40)
+//   restoreDefaults()   called by presets with restoreDefaults: true (per-case depths)
 //   latentHeating       { max, step, unit, digits } range of the latent-heating slider (lambda, T8d)
 //   displayModes        [{value, text}] display options valid here (render-sphere.wgsl modes)
 //   testCases/testCase/setTestCase(id)   IC selector (sim.setTestCase resets)
@@ -73,7 +129,7 @@ export function createSphereGeometry(device) {
 
   let testCase = 'bump';
   let meanDepth = 0; // set by each IC upload
-  let bumpDepth = 5960; // resting depth of the bump case (m); takes effect on reset
+  const depths = { ...CASE_DEPTH }; // resting depth (m) of the cases with a depth slider (bump, kelvin); on reset
   let omegaScale = 1;   // rotation rate in units of Earth's; rewrites the f grid live
   let state = null;
 
@@ -85,17 +141,18 @@ export function createSphereGeometry(device) {
     aspect: 2,
     supportsTracer: true,
     tracer: { wgsl: tracerSphereWGSL, rateScale: 1 / TRACER_RATE_UNIT, radius: a, table: tracerGrid.rowTable, rowInfo: rowInfoF32(sphereRows(tracerGrid)) }, // Tproxy cos(2 phi), Gaussian weights
-    get defaultGain() { return DEFAULT_GAIN[testCase] ?? 5; },
+    get defaultGain() { return gainOf(testCase, 0); },
     // Per display mode: SWE views follow the test case, moisture views (6 q, 7 precip rate, 8 accumulated
     // precip) use the shared normalisation (gain 5 = full range, see render-sphere.wgsl).
-    defaultGainFor(mode) { return mode >= 6 ? 5 : (DEFAULT_GAIN[testCase] ?? 5); },
+    defaultGainFor(mode) { return mode >= 6 ? 5 : gainOf(testCase, mode); },
+    gainRange: { min: 1, max: 200 }, // gain slider range (main.js; flat keeps the page's 1..40). Kelvin needs ~150.
     moistureUnit: 'per model hour', // k_evap / k_prec labels (rateScale 1/3600)
     // Latent-heating slider (T8d): lambda in metres of depth per unit q precipitated. WS5 30-day runs
     // (k_evap 0.01): NaN by day 30 at 4000 m (day 24 at 5000), 3000 m survives 30 days with the layer
     // nearly emptied (h_min 350 m); the slider max is half of 3000. Above ~1000 m the moist feedback keeps
     // growing beyond 30 days (1000 m: max|u| 58 -> 127 m/s from day 30 to 60), so watch long runs.
     latentHeating: { max: 1500, step: 50, unit: 'm per unit q', digits: 0 },
-    presets: [], // none yet (WS5 with moisture is already lively); same schema as flat.js PRESETS
+    presets: PRESETS, // GFD demos (T11a), see PRESETS above
     metricBuf,
     schemes: {
       'spectral-swe': (d, ctx) => createSpectralSWE(d, { ...ctx, T, dt: DT }),
@@ -110,7 +167,7 @@ export function createSphereGeometry(device) {
     // Flat-model parameters that have no meaning here are hidden, not greyed out. The moisture
     // sliders apply (T8b: q_sat(T) evaporation / RH_crit precipitation as on flat, rates per model hour).
     // Possible later mappings: nu4 <-> spectral filter strength (K, p), scheme select once a
-    // second sphere scheme exists. sigma and the depth slider only act on the bump IC.
+    // second sphere scheme exists. sigma only acts on the bump IC, the depth slider on bump and kelvin.
     moistureControls: MOISTURE_CONTROLS, // additionally hidden while the moisture switch is off (sim.hiddenControls)
     moistureModes: MOISTURE_MODES,       // display modes unavailable while it is off
     get hiddenControls() {
@@ -118,17 +175,18 @@ export function createSphereGeometry(device) {
         'H2-slider', 'gp-slider', 'f-slider', 'beta-slider', 'Aeq-slider', 'tau-slider',
         'nu4-slider', 'layers-group', 'scheme-select',
       ];
-      if (testCase !== 'bump') hide.push('sigma-slider', 'H-slider');
+      if (testCase !== 'bump') hide.push('sigma-slider');
+      if (!(testCase in depths)) hide.push('H-slider');
       return hide;
     },
     sliders: {
       'H-slider': {
-        min: 500, max: 10000, step: 100,
-        get value() { return bumpDepth; },
+        min: 500, max: 10000, step: 20, // step 20 so the defaults (5960, 500) are slider values
+        get value() { return depths[testCase] ?? depths.bump; },
         name: 'mean depth', hint: '(m, resets run)',
-        title: 'Resting depth of the height-bump case (metres). Changing it resets the run (like σ). WS2/WS5 define their own depths.',
+        title: 'Resting depth of the height-bump and equatorial-bump (Kelvin) cases, in metres, remembered per case. Changing it resets the run (like σ). The other cases define their own depths.',
         fmt: v => String(Math.round(v)),
-        set(v) { bumpDepth = v; },
+        set(v) { if (testCase in depths) depths[testCase] = v; },
       },
       'omega-slider': {
         get value() { return omegaScale; },
@@ -156,6 +214,8 @@ export function createSphereGeometry(device) {
       if (!TEST_CASES.some(c => c.id === id)) throw new Error(`unknown sphere test case '${id}'`);
       testCase = id; // takes effect on the next uploadIC (sim.setTestCase resets)
     },
+    // 'default' preset: per-case depths back to their defaults (the test case / sliders are set by the preset).
+    restoreDefaults() { Object.assign(depths, CASE_DEPTH); },
     paramOverrides() { return { h_ref: meanDepth }; },
     formatTime(t) { return (t / DAY).toFixed(2) + ' d'; },
     statusInfo() { return `T${T} ${testCase} Ω×${omegaScale.toFixed(2)} dt=${DT}s`; },
@@ -164,7 +224,7 @@ export function createSphereGeometry(device) {
   };
 
   function makeIC(sigma) {
-    const ic = makeSphereIC(testCase, { nlat: NLAT, nlon: NLON, sigma, omegaScale, bumpDepth });
+    const ic = makeSphereIC(testCase, { nlat: NLAT, nlon: NLON, T, sigma, omegaScale, depth: depths[testCase] });
     meanDepth = ic.meanDepth;
     return ic.data;
   }

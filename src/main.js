@@ -68,6 +68,7 @@ const moistureCheck = document.getElementById('moisture-check');
 const presetSelect = document.getElementById('preset-select');
 const presetLabel  = document.getElementById('preset-label');
 const presetSep    = document.getElementById('preset-sep');
+const presetDesc   = document.getElementById('preset-desc');
 const evapLabel = document.getElementById('evap-label');
 const precLabel = document.getElementById('prec-label');
 const evapHint  = document.getElementById('evap-hint');
@@ -269,34 +270,69 @@ function refreshDisplayOptions(sim) {
   if (m !== sim.mode) sim.setDisplayMode(m); // previous mode may not exist here (also resets the gain default)
 }
 
-// Preset hook: geometry.presets = [{ id, label, values: { <slider id>: value }, scheme?, layers?: 1|2,
-// display?: mode }]. Applied through the controls themselves (events), so every listener runs; then reset.
+// Preset hook: geometry.presets = [{ id, label, description?, values: { <slider id>: value }, scheme?,
+// layers?: 1|2, display?: mode, gain?, moisture?, and (sphere) testCase?, omega?, depth?, sigma?, view?,
+// camera?: { lon, lat, distance }, restoreDefaults? }]. Applied through the controls themselves (events), so
+// every listener runs; then reset. `description` ("what to look for") is shown under the menu (#preset-desc);
+// presets without one show nothing there.
 function populatePresets(g) {
   const list = g.presets ?? [];
   while (presetSelect.options.length) presetSelect.remove(0);
   for (const p of list) presetSelect.add(new Option(p.label, p.id));
   presetLabel.style.display = presetSep.style.display = list.length ? '' : 'none';
+  showPresetDescription(g);
+}
+
+function showPresetDescription(g) {
+  const p = g.presets?.find(x => x.id === presetSelect.value);
+  presetDesc.textContent = p?.description ?? '';
+  presetDesc.style.display = p?.description ? '' : 'none';
 }
 
 function fire(el, type) { el.dispatchEvent(new Event(type, { bubbles: true })); }
 
 function applyPreset(sim, id) {
-  const p = sim.geometry.presets?.find(x => x.id === id);
+  const g = sim.geometry;
+  const p = g.presets?.find(x => x.id === id);
   if (!p) return;
+  if (p.restoreDefaults) g.restoreDefaults?.();
   // Presets turn moisture on unless they say otherwise (moisture: false), before anything else, so the moisture
   // sliders / display modes they set are available.
   setMoistureUI(sim, p.moisture ?? true);
   if (p.layers !== undefined && (p.layers === 2) !== isTwoLayer) (p.layers === 2 ? layer2Btn : layer1Btn).click();
-  if (p.scheme && sim.geometry.schemes[p.scheme]) { schemeSelect.value = p.scheme; fire(schemeSelect, 'change'); }
-  for (const [sid, v] of Object.entries(p.values ?? {})) {
+  if (p.scheme && g.schemes[p.scheme]) { schemeSelect.value = p.scheme; fire(schemeSelect, 'change'); }
+  // Test case first: the depth slider is per case and the case change resets the default gain.
+  if (p.testCase !== undefined && g.testCases) { caseSelect.value = p.testCase; fire(caseSelect, 'change'); }
+  const values = { ...(p.values ?? {}) };
+  if (p.omega !== undefined) values['omega-slider'] = p.omega;
+  if (p.depth !== undefined) values['H-slider'] = p.depth;
+  if (p.sigma !== undefined) values['sigma-slider'] = p.sigma;
+  for (const [sid, v] of Object.entries(values)) {
     const el = document.getElementById(sid);
     if (el) { el.value = v; fire(el, 'input'); }
   }
   if (p.display !== undefined) { displaySelect.value = String(p.display); fire(displaySelect, 'change'); }
+  // Explicit gain wins over defaultGainFor(display) (applied by the display change above); without one the
+  // display / case default stays.
+  if (p.gain !== undefined) { sim.setGain(p.gain); syncGain(sim); }
+  if (p.view !== undefined && sim.views?.some(v => v.id === p.view)) { viewSelect.value = p.view; fire(viewSelect, 'change'); }
+  if (p.camera && sim.views) {
+    const c = p.camera;
+    sim.camera.set({ lon: c.lon, lat: c.lat, roll: 0, ...(c.distance !== undefined ? { dist: c.distance } : {}) });
+    sim.camera.autoRotate = !!p.autoRotate; // a framed view should not spin away
+    rotateCheck.checked = sim.camera.autoRotate;
+  }
   sim.reset();
+  showPresetDescription(g);
 }
 
 // The gain is reset to geometry.defaultGain by sim on geometry switch / test-case change.
+// Slider range: geometry.gainRange { min, max } if given (sphere 1..200), else the page's markup (1..40).
+const pageGain = { min: gainSlider.min, max: gainSlider.max };
+function applyGainRange(sim) {
+  const r = sim.geometry.gainRange ?? pageGain;
+  gainSlider.min = r.min; gainSlider.max = r.max;
+}
 function syncGain(sim) {
   gainSlider.value = sim.gain;
   gainVal.textContent = sim.gain.toFixed(0);
@@ -348,6 +384,7 @@ function applyGeometryUI(sim) {
   evapLabel.title = `${baseTitles.evap} Units: ${unit}.`;
   precLabel.title = `${baseTitles.prec} Units: ${unit}.`;
   applyLambdaRange(sim);
+  applyGainRange(sim);
   refreshDisplayOptions(sim);
   syncGain(sim);
   applyHLabels(sim);
@@ -382,6 +419,10 @@ async function main() {
   if (!adapter) { status.textContent = 'No GPU adapter found'; return; }
 
   const device  = await adapter.requestDevice();
+  // Test hook (tests/sphere-presets.html embeds this page as index.html?test in an iframe): the parent may wrap
+  // the device before any buffer exists, and reads window.__app. Inert on normal page loads.
+  const testParent = new URLSearchParams(location.search).has('test') ? window.parent : null;
+  testParent?.__appDevice?.(device);
   const canvas  = document.getElementById('canvas');
   const context = canvas.getContext('webgpu');
   const format  = navigator.gpu.getPreferredCanvasFormat();
@@ -389,6 +430,7 @@ async function main() {
 
   const sim = createSimulation(device, format, undefined, 'sphere');
   simRef = sim;
+  if (testParent) window.__app = { sim, device };
 
   for (const id of Object.keys(geometries)) geometrySelect.add(new Option(id, id));
 
@@ -546,7 +588,8 @@ async function main() {
   caseSelect.addEventListener('change', () => {
     sim.setTestCase(caseSelect.value); // resets (and applies the case's default gain)
     syncGain(sim);
-    applyHiddenControls(sim);  // visibility can depend on the case (sigma / depth: bump only)
+    applyHLabels(sim);         // the depth slider is remembered per case (sphere: bump, kelvin)
+    applyHiddenControls(sim);  // visibility can depend on the case (sigma: bump; depth: bump, kelvin)
   });
 
   evapSlider.addEventListener('input', () => {
