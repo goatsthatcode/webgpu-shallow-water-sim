@@ -38,10 +38,10 @@ export const CASE_DEPTH = { bump: BUMP.H0, kelvin: 500 };
 export const RH = { R: 4, K: 7.848e-6, H0: 8000 };
 export const rhAngularSpeed = (Omega = SPHERE_EARTH.Omega, R = RH.R) => -2 * Omega / ((R + 1) * (R + 2));
 
-// Equatorial bump (case 'kelvin'): Gaussian of amplitude 5% of the depth on the equator at lon 180,
+// Equatorial bump (case 'kelvin'): Gaussian of amplitude 10% of the depth on the equator at lon 180,
 // e-folding radius = equatorial deformation radius sqrt(c / beta), c = sqrt(g H), beta = 2 Omega / a
 // (Earth's Omega: the shape does not follow the rotation slider). 500 m: c = 70 m/s, radius 1750 km.
-export const KELVIN = { ampFrac: 0.05, lon: Math.PI, lat: 0 };
+export const KELVIN = { ampFrac: 0.10, lon: Math.PI, lat: 0 };
 export function kelvinRadius(depth, { a, g, Omega } = SPHERE_EARTH) {
   return Math.sqrt(Math.sqrt(g * depth) / (2 * Omega / a)); // metres
 }
@@ -95,8 +95,9 @@ const BALANCED = new Set(['rh4', 'galewsky', 'galewsky-sym']);
 // WS2 / WS5 / rh4 / galewsky); depth is the resting depth of 'bump' / 'kelvin' (m; default CASE_DEPTH,
 // bumpDepth is the older name, still accepted). T = truncation of the balanced ICs (default the
 // largest dealiased one for nlon, i.e. 42 for 128).
+// ampFrac overrides the kelvin bump amplitude (fraction of the depth; default KELVIN.ampFrac).
 // hhat overrides Galewsky's perturbation amplitude (tests: 0 = unperturbed jet).
-export function makeSphereIC(caseId, { nlat, nlon, T = Math.floor((nlon - 1) / 3), sigma = 0.1, omegaScale = 1, depth, bumpDepth, hhat }) {
+export function makeSphereIC(caseId, { nlat, nlon, T = Math.floor((nlon - 1) / 3), sigma = 0.1, omegaScale = 1, depth, bumpDepth, hhat, ampFrac }) {
   const { a, g } = SPHERE_EARTH;
   const Omega = SPHERE_EARTH.Omega * omegaScale;
   const { mu, w } = gaussLegendre(nlat);
@@ -108,7 +109,7 @@ export function makeSphereIC(caseId, { nlat, nlon, T = Math.floor((nlon - 1) / 3
   const restDepth = depth ?? bumpDepth ?? CASE_DEPTH[caseId];
   if (BALANCED.has(caseId)) return finish(balancedCase(caseId, { T, nlat, nlon, omegaScale, mu, hhat }), w, nlat, nlon);
   if (caseId === 'kelvin') {
-    const r0 = kelvinRadius(restDepth) / a, amp = KELVIN.ampFrac * restDepth;
+    const r0 = kelvinRadius(restDepth) / a, amp = (ampFrac ?? KELVIN.ampFrac) * restDepth;
     for (let j = 0; j < nlat; j++) {
       const ph = Math.asin(mu[j]);
       for (let i = 0; i < nlon; i++) {

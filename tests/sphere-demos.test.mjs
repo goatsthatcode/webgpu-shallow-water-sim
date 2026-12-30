@@ -7,7 +7,7 @@ import { balancedHeight } from '../src/spectral/balance-cpu.js';
 import { createSWESphereCPU, EARTH, DAY } from '../src/spectral/swe-sphere-cpu.js';
 import { specIndex } from '../src/spectral/legendre-cpu.js';
 import {
-  makeSphereIC, galewskyHeightIntegral, sphereSHT, rhAngularSpeed, kelvinRadius, RH, CASE_DEPTH,
+  makeSphereIC, galewskyHeightIntegral, sphereSHT, rhAngularSpeed, kelvinRadius, RH, CASE_DEPTH, KELVIN,
 } from '../src/geometries/sphere-ic.js';
 
 const QUICK = process.argv.includes('--quick');
@@ -123,7 +123,7 @@ function rhPhaseSpeed({ linear = false, Kscale = 1, days = 5 } = {}) {
 // ======================================================================= 3. Kelvin wave
 console.log('== 3. kelvin: equatorial bump -> eastward Kelvin wave ==');
 function kelvinRun(depth, laps, linear = false) {
-  const ic = makeSphereIC('kelvin', { nlat, nlon, depth });
+  const ic = makeSphereIC('kelvin', { nlat, nlon, depth, ampFrac: kelvinFrac(depth) });
   const sw = linear ? swLin : swMain; // shadows the module solver for this run
   const r0 = sw.fromGrid({ h: ic.grid.h, u: ic.grid.u, v: ic.grid.v, hs: ic.grid.hs }); sw.fGrid = Float64Array.from(ic.grid.f);
   let s = r0.state;
@@ -158,7 +158,9 @@ function kelvinRun(depth, laps, linear = false) {
   const ampAt = (frac) => amps[Math.min(amps.length - 1, ts.findIndex((t) => t >= frac * lapT))];
   return { c, cm, lapT, amp0: KELVIN_AMP(depth), a025: ampAt(0.25), a125: ampAt(1.25), aEnd: amps[amps.length - 1], laps, rows: { ts, xs } };
 }
-const KELVIN_AMP = (d) => 0.05 * d;
+// the 500 m preset uses KELVIN.ampFrac (10%); the 5960 m comparison keeps the original 5% (a 10% bump is too steep there)
+const kelvinFrac = (d) => d === CASE_DEPTH.kelvin ? KELVIN.ampFrac : 0.05;
+const KELVIN_AMP = (d) => kelvinFrac(d) * d;
 const swMain = sw, swLin = createSWESphereCPU({ T, nlat, nlon, filter: FILTER, linear: true });
 for (const depth of [CASE_DEPTH.kelvin, 5960]) {
   if (QUICK && depth !== CASE_DEPTH.kelvin) continue;

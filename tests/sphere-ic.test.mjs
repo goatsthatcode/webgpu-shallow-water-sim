@@ -1,7 +1,7 @@
 // Run: node tests/sphere-ic.test.mjs
 // Checks the plain-JS sphere IC generator (src/geometries/sphere-ic.js, what the UI uploads)
 // against the float64 CPU solver's makeIC (src/spectral/swe-sphere-cpu.js), and the block layout.
-import { makeSphereIC, makeCoriolis, CASE_DEPTH, RH, GALEWSKY, galewskyU, kelvinRadius, TEST_CASES } from '../src/geometries/sphere-ic.js';
+import { makeSphereIC, makeCoriolis, CASE_DEPTH, RH, GALEWSKY, galewskyU, kelvinRadius, TEST_CASES, KELVIN } from '../src/geometries/sphere-ic.js';
 import { gaussLegendre } from '../src/spectral/legendre-cpu.js';
 import { createSWESphereCPU, EARTH } from '../src/spectral/swe-sphere-cpu.js';
 
@@ -62,12 +62,12 @@ for (const id of ['rh4', 'kelvin', 'galewsky', 'galewsky-sym']) {
   check('rh4: u, v = analytic winds of psi (rel)', Math.max(eu, ev) / um, 1e-10);
   check('rh4: area-mean depth = 8000 m', Math.abs(ic.meanDepth - RH.H0), 1e-6);
 }
-{ // kelvin: rest, Gaussian on the equator at lon 180, amp 5% of depth, radius sqrt(c/beta)
+{ // kelvin: rest, Gaussian on the equator at lon 180, amp KELVIN.ampFrac of depth, radius sqrt(c/beta)
   for (const depth of [CASE_DEPTH.kelvin, 5960]) {
-    const ic = makeSphereIC('kelvin', { nlat, nlon, depth }), blk = (k) => ic.data.subarray(k * ng, (k + 1) * ng);
+    const ic = makeSphereIC('kelvin', { nlat, nlon, depth }), frac = KELVIN.ampFrac, blk = (k) => ic.data.subarray(k * ng, (k + 1) * ng);
     let hmax = -Infinity, kmax = 0; blk(0).forEach((x, k) => { if (x > hmax) { hmax = x; kmax = k; } });
     check(`kelvin ${depth} m: u = v = 0`, Math.max(maxabs(blk(1)), maxabs(blk(2))), 0);
-    check(`kelvin ${depth} m: peak ~ depth * 1.05 (grid sampled, rel)`, Math.abs(hmax - 1.05 * depth) / (0.05 * depth), 0.05);
+    check(`kelvin ${depth} m: peak ~ depth * (1 + ampFrac) (grid sampled, rel)`, Math.abs(hmax - (1 + frac) * depth) / (frac * depth), 0.05);
     check(`kelvin ${depth} m: peak at lon 180 next to the equator`, Math.abs(kmax % nlon - nlon / 2) + (Math.abs(Math.floor(kmax / nlon) - nlat / 2 + 0.5) - 0.5), 0);
   }
   check('kelvin: radius at 500 m = 1749 km', Math.abs(kelvinRadius(500) / 1e3 - 1749), 1);

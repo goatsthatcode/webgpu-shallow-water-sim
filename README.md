@@ -262,7 +262,7 @@ Touch is supported. A 30-degree graticule is drawn, fainter when zoomed out. App
 
 ## Presets
 
-Each preset sets sliders, scheme, layers, display and gain, and then resets the run; its description line (the "what to look for") appears under the controls. The theory numbers below are what the headless checks gate against; the checks are `tests/flat-demos.html` (flat, tolerances in the page) and `tests/sphere-demos.test.mjs` (sphere, float64 CPU solver, output quoted from a run for this README).
+Each preset sets sliders, scheme, layers, display and gain, and then resets the run; its description line (the "what to look for") appears under the controls. Changing any control a preset sets (a slider, select, checkbox or layer button) by hand switches the menu to a disabled `(custom)` entry and replaces the description with a neutral note; choosing a preset again re-applies it. The theory numbers below are what the headless checks gate against; the checks are `tests/flat-demos.html` (flat, tolerances in the page) and `tests/sphere-demos.test.mjs` (sphere, float64 CPU solver, output quoted from a run for this README).
 
 ### Flat presets
 
@@ -282,7 +282,7 @@ Each preset sets sliders, scheme, layers, display and gain, and then resets the 
 |---|---|---|
 | `default` | Page start: bump at 30N, 5960 m, moisture on, globe | (initial state) |
 | `Rossby wave (Rossby-Haurwitz R=4)` | Four highs and lows drift **west**, about 22 degrees/day (a lap in about 16 days); the pattern is a wave, not advected by the wind | theory −24.07 deg/day (non-divergent, rigid lid); free-surface linear SWE −22.3, nonlinear model −22.4 (−6.9%) |
-| `Kelvin wave (equator, 500 m)` | Equatorial bump splits: Kelvin wave east at `√(gH) = 70 m/s` (one lap in about 6.6 days), slower Rossby lobes go west | tracked speed 72.9 m/s = 1.04 × √(gH) (1.8% from sphericity, 2.3% finite amplitude); peak survives one lap |
+| `Kelvin wave (equator, 500 m)` | Opens in map view at gain 150. A 50 m equatorial bump (10% of the depth) splits: a ~20 m Kelvin crest runs east at about `√(gH) = 70 m/s` (+6%; one lap in about 6.3 days, wrapping the map edge), slower Rossby lobes go west. Switch to the globe for the face-on view | tracked speed 74.0 m/s = 1.057 × √(gH) (1.9% from sphericity, 3.8% finite amplitude); peak survives 1.5 laps, stable |
 | `adjustment: small bump (radiates away)` | r₀ 640 km ≪ L_R 3300 km: collapses into gravity waves; about 1% stays | peak retained 0.9% at day 3 (f-plane theory 3.8%) |
 | `adjustment: large bump (stays, geostrophic)` | r₀ 2550 km ≫ L_R 960 km (500 m): about 55% stays as a balanced anticyclone drifting west. Set Ω to 0 to see it radiate away | peak retained 56.7% (f-plane theory 70.1%); Ω = 0 keeps 2.2% |
 | `jet instability (Galewsky)` | 80 m/s jet at 45N with a small perturbation: rolls up into vortices by day 4-6 (vorticity view). T42 resolves it coarsely | unperturbed jet height holds to 4.4 m over a day (filter only); eddy vorticity grows ×132 from day 1 to day 6 |

@@ -121,11 +121,47 @@ async function main() {
   check('default preset: bump, Omega 1, sigma 0.1, depth 5960, moisture on, speed 2, gain 25', sim.testCase === 'bump' && near(sim.geometry.sliders['omega-slider'].value, 1)
     && near(sim.sigma, 0.1) && sim.geometry.sliders['H-slider'].value === 5960 && sim.moisture && $('speed-slider').value === '2' && sim.gain === 25);
 
+  // "(custom)" state: a user edit of any preset-settable control flips the menu; re-applying restores it
+  async function customCheck(geo, presetId, edits) {
+    const sel = $('preset-select'), desc = $('preset-desc');
+    const custom = () => sel.value === 'custom' && sel.selectedOptions[0].disabled && /^\(custom\)/.test(sel.selectedOptions[0].textContent)
+      && !desc.textContent.startsWith(sim.geometry.presets.find(x => x.id === presetId).description.slice(0, 20));
+    sel.value = presetId; fire(sel, 'change'); await sleep(50);
+    const p = sim.geometry.presets.find(x => x.id === presetId);
+    check(`${geo} custom: applying '${presetId}' shows it (no custom option, description shown)`, sel.value === presetId && ![...sel.options].some(o => o.value === 'custom') && desc.textContent === p.description);
+    for (const [name, change] of edits) {
+      sel.value = presetId; fire(sel, 'change'); await sleep(30);
+      change();
+      check(`${geo} custom: ${name} -> select shows (custom), neutral note`, custom() && desc.style.display !== 'none' && desc.textContent !== p.description, `(select=${sel.value}, note="${desc.textContent.slice(0, 30)}")`);
+      sel.value = presetId; fire(sel, 'change'); await sleep(30);
+      check(`${geo} custom: re-applying '${presetId}' after ${name} restores it`, sel.value === presetId && ![...sel.options].some(o => o.value === 'custom') && desc.textContent === p.description && sim.step === 0);
+    }
+  }
+  await customCheck('sphere', 'kelvin-wave', [
+    ['gain slider', () => { $('gain-slider').value = 60; fire($('gain-slider'), 'input'); }],
+    ['speed slider', () => { $('speed-slider').value = 7; fire($('speed-slider'), 'input'); }],
+    ['display select', () => { $('display-select').value = '1'; fire($('display-select'), 'change'); }],
+    ['view select', () => { $('view-select').value = 'globe'; fire($('view-select'), 'change'); }],
+    ['moisture checkbox', () => { $('moisture-check').checked = true; fire($('moisture-check'), 'change'); }],
+    ['test case select', () => { $('case-select').value = 'ws5'; fire($('case-select'), 'change'); }],
+  ]);
+  {
+    const sel = $('preset-select'); // repeated edits keep a single custom entry; geometry switch resets to default
+    $('gain-slider').value = 30; fire($('gain-slider'), 'input'); $('gain-slider').value = 31; fire($('gain-slider'), 'input');
+    check('custom: one (custom) entry after repeated edits', [...sel.options].filter(o => o.value === 'custom').length === 1 && sel.value === 'custom');
+  }
+
   // flat: switch geometry, apply every flat preset (explicit gain honoured), back to the sphere
   $('geometry-select').value = 'flat'; fire($('geometry-select'), 'change'); await sleep(100);
   check('flat: preset menu populated, description line handled', $('preset-select').options.length >= 1,
     `(${[...$('preset-select').options].map(o => o.value).join(', ')})`);
   check('flat: gain slider range back to the page 1..40', $('gain-slider').max === '40');
+  check('flat: geometry switch resets the menu to default (no custom)', $('preset-select').value === 'default' && ![...$('preset-select').options].some(o => o.value === 'custom'));
+  await customCheck('flat', 'gravity-waves', [
+    ['tau slider', () => { $('tau-slider').value = 600; fire($('tau-slider'), 'input'); }],
+    ['scheme select', () => { $('scheme-select').value = 'rk4'; fire($('scheme-select'), 'change'); }],
+    ['layer button', () => { $('layer2-btn').click(); }],
+  ]);
   for (const p of sim.geometry.presets) await applyAndCheck(p);
   $('geometry-select').value = 'sphere'; fire($('geometry-select'), 'change'); await sleep(100);
   check('back on sphere: gain range 1..200, presets listed', $('gain-slider').max === '200' && $('preset-select').options.length >= 8);

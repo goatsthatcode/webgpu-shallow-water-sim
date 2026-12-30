@@ -283,10 +283,33 @@ function populatePresets(g) {
   showPresetDescription(g);
 }
 
+const CUSTOM_ID = 'custom';
+const CUSTOM_NOTE = 'Custom settings: a control was changed by hand after the preset. Choose a preset to restore it.';
+
 function showPresetDescription(g) {
+  const custom = presetSelect.value === CUSTOM_ID;
   const p = g.presets?.find(x => x.id === presetSelect.value);
-  presetDesc.textContent = p?.description ?? '';
-  presetDesc.style.display = p?.description ? '' : 'none';
+  const text = custom ? CUSTOM_NOTE : (p?.description ?? '');
+  presetDesc.textContent = text;
+  presetDesc.style.display = text ? '' : 'none';
+}
+
+// "(custom)" state: as soon as the user changes any control a preset can set, the menu shows a disabled
+// "(custom)" entry (added on demand, removed again when a preset is applied) and the description line is
+// replaced by a neutral note. applyPreset drives the controls through their own events, so it raises
+// `applyingPreset`; those events must not count as user edits.
+let applyingPreset = false;
+const NOT_PRESET_CONTROLS = new Set(['preset-select', 'geometry-select', 'smooth-check']);
+function markCustom(g) {
+  if (!(g.presets?.length) || presetSelect.value === CUSTOM_ID) return;
+  const o = new Option('(custom)', CUSTOM_ID);
+  o.disabled = true;
+  presetSelect.add(o);
+  presetSelect.value = CUSTOM_ID;
+  showPresetDescription(g);
+}
+function clearCustom() {
+  for (const o of [...presetSelect.options]) if (o.value === CUSTOM_ID) presetSelect.remove(o.index);
 }
 
 function fire(el, type) { el.dispatchEvent(new Event(type, { bubbles: true })); }
@@ -295,6 +318,14 @@ function applyPreset(sim, id) {
   const g = sim.geometry;
   const p = g.presets?.find(x => x.id === id);
   if (!p) return;
+  applyingPreset = true;
+  try { applyPresetControls(sim, g, p); } finally { applyingPreset = false; }
+  clearCustom();
+  presetSelect.value = p.id;
+  showPresetDescription(g);
+}
+
+function applyPresetControls(sim, g, p) {
   if (p.restoreDefaults) g.restoreDefaults?.();
   // Presets turn moisture on unless they say otherwise (moisture: false), before anything else, so the moisture
   // sliders / display modes they set are available.
@@ -323,7 +354,6 @@ function applyPreset(sim, id) {
     rotateCheck.checked = sim.camera.autoRotate;
   }
   sim.reset();
-  showPresetDescription(g);
 }
 
 // The gain is reset to geometry.defaultGain by sim on geometry switch / test-case change.
@@ -564,7 +594,15 @@ async function main() {
 
   moistureCheck.addEventListener('change', () => setMoistureUI(sim, moistureCheck.checked));
 
-  presetSelect.addEventListener('change', () => applyPreset(sim, presetSelect.value));
+  presetSelect.addEventListener('change', () => { if (presetSelect.value !== CUSTOM_ID) applyPreset(sim, presetSelect.value); });
+  // user edits of any preset-settable control (sliders, selects, checkboxes, layer buttons) -> "(custom)"
+  const onUserEdit = (e) => {
+    if (applyingPreset) return;
+    const t = e.target;
+    if (!t?.id || NOT_PRESET_CONTROLS.has(t.id)) return;
+    if (e.type === 'click' ? (t.id === 'layer1-btn' || t.id === 'layer2-btn') : (t.matches?.('input, select'))) markCustom(sim.geometry);
+  };
+  for (const type of ['input', 'change', 'click']) document.addEventListener(type, onUserEdit);
 
   resetBtn.addEventListener('click', () => sim.reset());
 

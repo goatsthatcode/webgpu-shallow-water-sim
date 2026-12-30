@@ -28,7 +28,7 @@ const TRACER_RATE_UNIT = 3600; // s
 const DEFAULT_GAIN = {
   bump: 25, ws2: 5, 'ws2-tilt': 5, ws5: 5,
   rh4: { 0: 5, 1: 2, default: 5 },             // h anomaly -810..+540 m, |zeta| <= ~1e-4
-  kelvin: { 0: 200, 1: 40, default: 200 },     // 500 m depth: 25 m bump, ~10-13 m Kelvin crest (saturates at 17.5 m)
+  kelvin: { 0: 150, 1: 40, default: 150 },     // 500 m depth: 50 m bump, ~20-26 m Kelvin crest (saturates at 23 m)
   galewsky: { 0: 5, 1: 2, default: 5 },        // jet h drop ~1100 m, |zeta| <= 1.1e-4
   'galewsky-sym': { 0: 5, 1: 2, default: 5 },
 };
@@ -54,9 +54,9 @@ const PRESETS = [
     testCase: 'rh4', omega: 1, values: { [SPEED]: 4 }, display: 0, moisture: false,
     view: 'globe', camera: { lon: 180, lat: 50, distance: 3.2 } },
   { id: 'kelvin-wave', label: 'Kelvin wave (equator, 500 m)',
-    description: 'An equatorial bump splits: a Kelvin wave runs EAST along the equator at sqrt(gH) = 70 m/s (one lap in ~6.6 days), slower Rossby waves (two off-equator lobes) drift west at ~1/3 of that.',
-    testCase: 'kelvin', omega: 1, depth: 500, values: { [SPEED]: 2 }, display: 0, moisture: false,
-    view: 'globe', camera: { lon: 180, lat: 0, distance: 3.2 } },
+    description: 'Map view of the equator. A 50 m equatorial bump splits: a ~20 m Kelvin crest runs EAST along the equator at about sqrt(gH) = 70 m/s (+6%; one lap in ~6.3 days, it wraps the map edge), slower Rossby waves (two off-equator lobes) drift west at ~1/3 of that. Switch the view to globe to see it face-on.',
+    testCase: 'kelvin', omega: 1, depth: 500, values: { [SPEED]: 2 }, display: 0, gain: 150, moisture: false,
+    view: 'map', camera: { lon: 180, lat: 0, distance: 3.2 } },
   { id: 'adjustment-small', label: 'adjustment: small bump (radiates away)',
     description: 'Bump much smaller than the deformation radius (r0 640 km vs L_R 3300 km): it collapses into gravity waves and almost nothing (~1%) stays. Compare with "adjustment: large bump".',
     testCase: 'bump', omega: 1, depth: 5960, sigma: 0.05, values: { [SPEED]: 1 }, display: 0, gain: 25, moisture: false,
@@ -145,7 +145,7 @@ export function createSphereGeometry(device) {
     // Per display mode: SWE views follow the test case, moisture views (6 q, 7 precip rate, 8 accumulated
     // precip) use the shared normalisation (gain 5 = full range, see render-sphere.wgsl).
     defaultGainFor(mode) { return mode >= 6 ? 5 : gainOf(testCase, mode); },
-    gainRange: { min: 1, max: 200 }, // gain slider range (main.js; flat keeps the page's 1..40). Kelvin needs ~150.
+    gainRange: { min: 1, max: 200 }, // gain slider range (main.js; flat keeps the page's 1..40). Kelvin uses 150.
     moistureUnit: 'per model hour', // k_evap / k_prec labels (rateScale 1/3600)
     // Latent-heating slider (T8d): lambda in metres of depth per unit q precipitated. WS5 30-day runs
     // (k_evap 0.01): NaN by day 30 at 4000 m (day 24 at 5000), 3000 m survives 30 days with the layer
