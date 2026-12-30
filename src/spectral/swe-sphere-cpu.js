@@ -32,22 +32,35 @@
 //   per step) the spectral hyperdiffusion filter
 //     c_l^m *= exp(-dt * K * (l(l+1)/(T(T+1)))^p)    applied to zeta, delta, phi.
 //   l = 0 factor is exactly 1 (mass untouched).
+//   Optional radiative relaxation + linear drag (T13a, off by default; src/spectral/forcing.js and
+//   docs/SPEC-T13-forcing.md), operator split AFTER the filter, once per step, exact exponentials:
+//     Phi' <- Phi_eq' + (Phi' - Phi_eq') e^{-dt/tau_rad},   zeta, delta <- e^{-dt/tau_drag} (zeta, delta)
+//   written as Phi' -= k_rad (Phi' - Phi_eq'), zeta -= k_drag zeta, k = 1 - e^{-dt/tau} = -expm1(-dt/tau)
+//   (same arithmetic form as the GPU kernel swe-forcing.wgsl).
+//   Phi_eq' is a spectral array with (0,0) = 0, so Phi'_00 (mass) is untouched. Off (forcing null, or both
+//   taus non-positive / infinite) = no arithmetic at all, i.e. bit-identical to the unforced solver.
 //
 // API
 //   const sw = createSWESphereCPU({ T, nlat, nlon, a, Omega, g, filter: {K, p} | null, linear });
 //   sw.makeIC(caseId, opts) -> { state, PhiBar, phisSpec, grid:{h,u,v,hs}, hExact? }
-//       caseId: 'ws2' (opts.alpha), 'ws5', 'mode' (single harmonic in Phi': opts {l,m,amp,PhiBar}).
+//       caseId: 'ws2' (opts.alpha), 'ws5', 'mode' (single harmonic in Phi': opts {l,m,amp,PhiBar}),
+//       'rest' (no flow, flat surface, opts.depth m).
 //       Also installs the case constants (sw.PhiBar, sw.phisSpec, sw.phisGrid) in the solver.
 //   sw.tendency(state, keep=false) -> dstate   (keep: dstate.stages = grid/spectral intermediates)
 //   sw.rk4Step(state, dt, keep=false) -> new state (filter applied); keep: .stages = {k1..k4, s2..s4, unfiltered}
 //   sw.applyFilter(state, dt) -> new state
 //   sw.setPhiSource(Pgrid | null, scale) -> source spectrum (or null); see EQUATIONS
+//   sw.setForcing({ tauRad, tauDrag, PhiEqSpec } | null) -> the installed forcing (or null); also the
+//       constructor option `forcing`. tau in s (<= 0 / null / Infinity = that process off), PhiEqSpec =
+//       spectral Phi_eq' (forcing.js equilibriumPhiSpec; (0,0) is forced to 0; default zeros).
+//   sw.applyForcing(state, dt, forcing = sw.forcing) -> new state (the split step used by rk4Step)
 //   sw.heightGrid(state) -> free-surface h on the grid (m)
 //   sw.diagnostics(state) -> { mass, energy, enstrophy, hmin, hmax, ... }
 //   state = { zeta, delta, phi, t }  (Float64Array spectra, t in seconds)
 
 import { createSHTCPU } from './sht-cpu.js';
 import { specIndex, forwardCPU, inverseCPU, specOffset } from './legendre-cpu.js';
+import { forcingFactors } from './forcing.js';
 
 // ---------------------------------------------------------------------------
 // Fast transforms: numerically equivalent re-implementation of the four sht-cpu.js
@@ -151,7 +164,7 @@ export const DAY = 86400;
 
 export function createSWESphereCPU({
   T = 42, nlat = 64, nlon = 128, a = EARTH.a, Omega = EARTH.Omega, g = EARTH.g,
-  filter = null, linear = false, transforms = 'fast',
+  filter = null, linear = false, transforms = 'fast', forcing = null,
 } = {}) {
   const S0 = createSHTCPU({ T, nlat, nlon, a });
   // S: transform provider. 'fast' (default) overrides the four per-stage transforms with the
@@ -174,7 +187,19 @@ export function createSWESphereCPU({
     sht: S, T, nlat, nlon, a, Omega, g, filter, linear, wArea, lOf, fGrid: fStandard, fStandard,
     PhiBar: 0, phisSpec: new Float64Array(nsf), phisGrid: new Float64Array(ng),
     phiSource: null, // latent-heating source spectrum for d Phi'/dt (setPhiSource), null = off
+    forcing: null,   // radiative relaxation + drag (setForcing), null = off
   };
+
+  // Radiative relaxation + linear drag (T13a). Stores a normalised copy; null when fully off.
+  function setForcing(fc) {
+    if (!fc) return (sw.forcing = null);
+    const PhiEqSpec = Float64Array.from(fc.PhiEqSpec ?? new Float64Array(nsf));
+    if (PhiEqSpec.length !== nsf) throw new Error(`setForcing: PhiEqSpec length ${PhiEqSpec.length} != ${nsf}`);
+    PhiEqSpec[0] = 0; PhiEqSpec[1] = 0;
+    const f = { tauRad: fc.tauRad ?? Infinity, tauDrag: fc.tauDrag ?? Infinity, PhiEqSpec };
+    const { kRad, kDrag } = forcingFactors(1, f.tauRad, f.tauDrag);
+    return (sw.forcing = kRad === 0 && kDrag === 0 ? null : f);
+  }
 
   // Latent-heating source (T8d): S = analysis(scale * P) with S_00 = 0 (mean removed exactly).
   function setPhiSource(P, scale = 1) {
@@ -238,6 +263,15 @@ export function createSWESphereCPU({
     return o;
   }
 
+  function applyForcing(s, dt, fc = sw.forcing) {
+    if (!fc) return s;
+    const { kRad, kDrag } = forcingFactors(dt, fc.tauRad, fc.tauDrag), eq = fc.PhiEqSpec;
+    const o = { zeta: s.zeta, delta: s.delta, phi: s.phi, t: s.t };
+    if (kDrag) { o.zeta = Float64Array.from(s.zeta, (x) => x - kDrag * x); o.delta = Float64Array.from(s.delta, (x) => x - kDrag * x); }
+    if (kRad) { o.phi = new Float64Array(nsf); for (let i = 0; i < nsf; i++) o.phi[i] = s.phi[i] - kRad * (s.phi[i] - eq[i]); }
+    return o;
+  }
+
   function rk4Step(s, dt, keep = false) {
     const k1 = tendency(s, keep);
     const s2 = combine(s, k1, dt / 2), k2 = tendency(s2, keep);
@@ -248,7 +282,8 @@ export function createSWESphereCPU({
       const o = un[q], a0 = s[q], a1 = k1[q], a2 = k2[q], a3 = k3[q], a4 = k4[q];
       for (let i = 0; i < nsf; i++) o[i] = a0[i] + dt / 6 * (a1[i] + 2 * a2[i] + 2 * a3[i] + a4[i]);
     }
-    const out = applyFilter(un, dt);
+    let out = applyFilter(un, dt);
+    if (sw.forcing) out = applyForcing(out, dt);
     if (keep) out.stages = { k1, k2, k3, k4, s2, s3, s4, unfiltered: un };
     return out;
   }
@@ -347,9 +382,15 @@ export function createSWESphereCPU({
       sw.PhiBar = PhiBar; sw.phisSpec = zeros(); sw.phisGrid = new Float64Array(ng); sw.fGrid = fStandard;
       return { state: { zeta: zeros(), delta: zeros(), phi, t: 0 }, PhiBar, phisSpec: sw.phisSpec };
     }
+    if (caseId === 'rest') { // fluid at rest, flat surface, uniform depth opts.depth (m; forcing spin-up, T13a)
+      const PhiBar = g * (opts.depth ?? 1000);
+      sw.PhiBar = PhiBar; sw.phisSpec = zeros(); sw.phisGrid = new Float64Array(ng); sw.fGrid = fStandard;
+      return { state: { zeta: zeros(), delta: zeros(), phi: zeros(), t: 0 }, PhiBar, phisSpec: sw.phisSpec };
+    }
     throw new Error(`makeIC: unknown case ${caseId}`);
   }
 
-  Object.assign(sw, { setPhiSource, tendency, rk4Step, applyFilter, run, makeIC, fromGrid, heightGrid, diagnostics, errorNorms, integrate, filterRate });
+  if (forcing) setForcing(forcing);
+  Object.assign(sw, { setPhiSource, setForcing, applyForcing, tendency, rk4Step, applyFilter, run, makeIC, fromGrid, heightGrid, diagnostics, errorNorms, integrate, filterRate });
   return sw;
 }

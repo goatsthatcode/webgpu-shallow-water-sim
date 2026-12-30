@@ -31,6 +31,18 @@
 //   all 4 stages: d Phi'/dt += g lambda (P/s - area mean). Phi'_00 (mass) is unaffected. lambda = 0
 //   records no extra dispatches and uses the unmodified T7b fwd_tend pipelines (override LATENT = false),
 //   so results are bit-identical; the LATENT pipelines are compiled on the first lambda != 0.
+// setForcing({ enabled, tauRad, tauDrag, phiEqSpec }): radiative relaxation + linear drag (T13a;
+//   docs/SPEC-T13-forcing.md, CPU reference swe-sphere-cpu.js applyForcing). Partial updates: omitted keys
+//   keep their previous value. tauRad / tauDrag in s (<= 0, null or Infinity = that process off);
+//   phiEqSpec = spectral Phi_eq' (m^2/s^2) in the triangular interleaved layout (length debug.SF; f64 or
+//   f32 array, e.g. from src/spectral/forcing.js buildPhiEqSpec({ T, nlat, nlon, ... })) or a callback
+//   ({ T, nlat, nlon, a, g }) -> such an array; its (0,0) coefficient is set to 0 (mass conserved).
+//   While enabled and at least one tau is finite, each step records ONE extra dispatch after the last RK4
+//   stage (after the filter, before the synthesis of s_{n+1}) of a separate, lazily compiled shader module
+//   (swe-forcing.wgsl): Phi' -= kr (Phi' - Phi_eq'), zeta, delta -= kd (zeta, delta), k = 1 - e^{-dt/tau}.
+//   Otherwise nothing extra is recorded and the T7b pipelines run unchanged (bit-identical). Each call
+//   re-uploads the 2 rate floats; a new phiEqSpec uploads SF floats. Takes effect from the next recorded step.
+//   forcingEnabled (getter) = whether the forcing dispatch is currently recorded; forcing = current settings.
 // setCur(1): ignored (there is no second buffer; sim.setScheme passes the previous scheme's readBuf,
 //   which is always 0 on the sphere).
 //
@@ -45,11 +57,14 @@
 // setCur(0) submits its own command buffer on device.queue (queue order keeps it after uploadIC's
 // writeBuffer and before the next tick's submit).
 //
-// .debug (validation only, used by tests/swe-sphere-gpu.html): buffers, offs, loadCase, loadState,
-//   encodeStage0, encodeStep (keep=true writes per-stage spectral intermediates to the work buffer at
-//   offs.dbg: per stage 7 fields divEta, curlEta, divPhi, keSpec, dzeta, ddelta, dphi), dispatches.
+// .debug (validation only, used by tests/swe-sphere-gpu.html, tests/forcing-gpu.html): buffers, offs,
+//   loadCase, loadState, encodeStage0, encodeStep (includes the forcing dispatch while forcing is on;
+//   keep=true writes per-stage spectral intermediates to the work buffer at offs.dbg: per stage 7 fields
+//   divEta, curlEta, divPhi, keSpec, dzeta, ddelta, dphi), encodeForcing (the forcing step alone),
+//   forcingBuffer (getter), dispatches.
 
 import sweWGSL from '../spectral/swe-sphere.wgsl?raw';
+import forcingWGSL from '../spectral/swe-forcing.wgsl?raw';
 import { createFFT } from '../spectral/fft.js';
 import { buildLegendre, triSize, specOffset } from '../spectral/legendre-cpu.js';
 import { validateSHT } from '../spectral/sht-cpu.js';
@@ -115,6 +130,9 @@ export function createSpectralSWE(device, ctx) {
   const precipBuf = ctx.precip ?? mkBuf('precip-dummy', NG);
   const precipRateScale = ctx.precipRateScale ?? 1;
   let lambda = 0;
+  // radiative forcing (T13a): settings, lazily created buffer [Phi_eq' (SF) | kr, kd, 0, 0] and dispatch
+  const forcing = { enabled: false, tauRad: Infinity, tauDrag: Infinity };
+  let forcK = { kRad: 0, kDrag: 0 }, forcBuf = null, forcDisp = null;
 
   // ---------------------------------------------------------------- pipelines + bind groups
   const module = device.createShaderModule({
@@ -168,7 +186,46 @@ export function createSpectralSWE(device, ctx) {
   const prodStep = stepList(fwd);
   let prodStepSrc = null; // [...srcList, ...stepList(latent fwd_tend)], built on the first lambda != 0
   const latentOn = () => lambda !== 0;
-  const prodList = () => (latentOn() ? (prodStepSrc ??= [...srcList, ...stepList(getFwd(false, true))]) : prodStep);
+  const forcingOn = () => forcing.enabled && (forcK.kRad !== 0 || forcK.kDrag !== 0);
+  // forcing variants of the step lists: the forcing dispatch goes after F[3] (s_n updated + filtered)
+  // and before D.invS (synthesis of s_{n+1}), i.e. index 18 of stepList; [latent] cached lazily
+  const withForcing = (list) => [...list.slice(0, 18), forcDisp, ...list.slice(18)];
+  const prodForc = [null, null];
+  const prodList = () => {
+    if (!forcingOn()) return latentOn() ? (prodStepSrc ??= [...srcList, ...stepList(getFwd(false, true))]) : prodStep;
+    const lt = latentOn();
+    return (prodForc[+lt] ??= lt ? [...srcList, ...withForcing(stepList(getFwd(false, true)))] : withForcing(prodStep));
+  };
+  const debugStep = (keep) => {
+    const l = stepList(getFwd(keep, latentOn()));
+    return [...(latentOn() ? srcList : []), ...(forcingOn() ? withForcing(l) : l)];
+  };
+
+  function ensureForcing() {
+    if (forcBuf) return;
+    forcBuf = mkBuf('forcing', SF + 4);
+    const fmod = device.createShaderModule({ label: 'swe-forcing', code: `const TRUNC: u32 = ${T}u;\n` + forcingWGSL });
+    const fp = device.createComputePipeline({ label: 'apply_forcing', layout: 'auto', compute: { module: fmod, entryPoint: 'apply_forcing' } });
+    forcDisp = disp(fp, { 0: B.state, 1: forcBuf }, ...specWG);
+  }
+  const kOf = (tau) => (tau > 0 && Number.isFinite(tau) ? -Math.expm1(-dt / tau) : 0);
+  function setForcing(opts = {}) {
+    if (opts.enabled !== undefined) forcing.enabled = !!opts.enabled;
+    if (opts.tauRad !== undefined) forcing.tauRad = opts.tauRad ?? Infinity;
+    if (opts.tauDrag !== undefined) forcing.tauDrag = opts.tauDrag ?? Infinity;
+    const needBuf = forcing.enabled || opts.phiEqSpec != null;
+    if (needBuf) ensureForcing();
+    if (opts.phiEqSpec != null) {
+      let eq = opts.phiEqSpec;
+      if (typeof eq === 'function') eq = eq({ T, nlat, nlon, a, g });
+      if (eq.length !== SF) throw new Error(`setForcing: phiEqSpec length ${eq.length} != ${SF}`);
+      const e32 = Float32Array.from(eq); e32[0] = 0; e32[1] = 0;
+      device.queue.writeBuffer(forcBuf, 0, e32);
+    }
+    const k = { kRad: kOf(forcing.tauRad), kDrag: kOf(forcing.tauDrag) };
+    if (forcBuf) device.queue.writeBuffer(forcBuf, SF * 4, new Float32Array([k.kRad, k.kDrag, 0, 0]));
+    forcK = k;
+  }
 
   function encodeList(encoder, list, label) {
     const pass = encoder.beginComputePass({ label });
@@ -211,9 +268,13 @@ export function createSpectralSWE(device, ctx) {
       encodeList(encoder, [...(latentOn() ? srcList : []), D.pw, D.fftF, F[0]], 'sswe-stage0');
     },
     encodeStep(encoder, keep = true) {
-      encodeList(encoder, [...(latentOn() ? srcList : []), ...stepList(getFwd(keep, latentOn()))], 'sswe-step');
+      encodeList(encoder, debugStep(keep), 'sswe-step');
     },
     encodeOutput(encoder) { encodeList(encoder, [D.out], 'sswe-out'); },
+    // the forcing split step alone on the state (validation of the kernel in isolation; creates the
+    // forcing resources if needed). Does not resynthesize the grid.
+    encodeForcing(encoder) { ensureForcing(); encodeList(encoder, [forcDisp], 'sswe-forcing'); },
+    get forcingBuffer() { return forcBuf; },
   };
 
   return {
@@ -231,6 +292,9 @@ export function createSpectralSWE(device, ctx) {
       device.queue.writeBuffer(prm, 8, new Float32Array([g * v * precipRateScale]));
     },
     get lambda() { return lambda; },
+    setForcing,
+    get forcingEnabled() { return forcingOn(); },
+    get forcing() { return { ...forcing, ...forcK }; },
     // The scheme caches f in its own grid buffer (copied from bufs[0] block 5 only at setCur(0)).
     // Call after rewriting block 5 to change f mid-run without resetting the state. ic_pw also
     // writes gridP, which is scratch (rewritten by the first pointwise pass of every step).
