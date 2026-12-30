@@ -42,6 +42,7 @@
 <body>
   <canvas id="canvas" width="700" height="700"></canvas>
   <div id="status">initializing...</div>
+  <div id="terrain-note" style="display:none; font-size: 11px; color: #a86; font-family: monospace;"></div>
 
   <!-- Row 1: playback -->
   <div class="controls-row">
@@ -154,6 +155,9 @@
     <span class="dim" id="smooth-sep" style="display:none">|</span>
     <label id="smooth-label" style="display:none" title="Bilinear interpolation of the raw fields between grid points (removes the blocky look; the map's default is off, the globe's on).">
       <input type="checkbox" id="smooth-check"> smooth
+    </label>
+    <label id="terrain-label" style="display:none" title="Sphere, test cases with topography (WS5): shade the mountain and draw contour lines of its height (every 500 m) and its footprint. Display only; does not change the simulation.">
+      <input type="checkbox" id="terrain-check"> terrain
     </label>
     <label id="rotate-label" style="display:none" title="Slowly spin the globe (8 degrees per second).">
       <input type="checkbox" id="rotate-check"> auto-rotate

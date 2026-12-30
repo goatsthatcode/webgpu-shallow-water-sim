@@ -90,7 +90,7 @@ export function project(cam, lon, lat, aspect) {
 }
 
 // View uniform, 16 f32 (struct View in sphere-display.wgsl).
-export function viewUniform(cam, { aspect = 1, interp = false, graticule } = {}) {
+export function viewUniform(cam, { aspect = 1, interp = false, graticule, terrain = 0 } = {}) {
   const { right, up, fwd, dist } = cameraBasis(cam);
   const out = new Float32Array(16);
   out.set(right, 0);
@@ -99,6 +99,7 @@ export function viewUniform(cam, { aspect = 1, interp = false, graticule } = {})
   out[12] = interp ? 1 : 0;
   out[13] = graticule ?? graticuleOpacity(dist);
   out[14] = aspect;
+  out[15] = terrain; // terrain overlay contour spacing in m (0 = off)
   return out;
 }
 

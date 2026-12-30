@@ -87,6 +87,13 @@ async function main() {
     if (p.camera) exp(`camera ${sim.camera.lon},${sim.camera.lat},${sim.camera.dist}`, near(sim.camera.lon, ((p.camera.lon + 180) % 360 + 360) % 360 - 180) && near(sim.camera.lat, p.camera.lat) && near(sim.camera.dist, p.camera.distance ?? sim.camera.dist) && !sim.camera.autoRotate);
     if (p.layers !== undefined) exp(`layers ${sim.layerMode}`, sim.layerMode === (p.layers === 2 ? 1 : 0));
     if (p.scheme) exp(`scheme ${sim.scheme}`, sim.scheme === p.scheme);
+    {
+      // terrain overlay: checkbox shown iff the case has topography; on when the preset says so (else by case default)
+      const info = g.terrainInfo ?? null, wantOn = !!info && (p.terrain ?? true);
+      exp(`terrain checkbox visible ${visible('terrain-check')} want ${!!info && !!g.views}`, visible('terrain-check') === (!!info && !!g.views));
+      exp(`terrain ${sim.terrain} want ${wantOn}`, sim.terrain === wantOn && $('terrain-check').checked === wantOn);
+      if (p.terrain) exp('preset with terrain:true has a case with topography', !!info);
+    }
     exp('step reset to 0', sim.step === 0);
     exp('description shown', p.description ? $('preset-desc').textContent === p.description && $('preset-desc').style.display !== 'none' : $('preset-desc').style.display === 'none');
     const steps = g.id === 'sphere' ? 300 : 200;
@@ -149,6 +156,26 @@ async function main() {
     const sel = $('preset-select'); // repeated edits keep a single custom entry; geometry switch resets to default
     $('gain-slider').value = 30; fire($('gain-slider'), 'input'); $('gain-slider').value = 31; fire($('gain-slider'), 'input');
     check('custom: one (custom) entry after repeated edits', [...sel.options].filter(o => o.value === 'custom').length === 1 && sel.value === 'custom');
+  }
+
+  // terrain checkbox (T17): hidden for cases without topography, shown + on for ws5 (manual selection too),
+  // toggling it redraws while paused and marks the preset menu (custom) like any control; the preset's own
+  // application does not.
+  {
+    const sel = $('preset-select');
+    $('case-select').value = 'rh4'; fire($('case-select'), 'change');
+    check('terrain: hidden and off for rh4', !visible('terrain-check') && !sim.terrain && sim.terrainInfo === null);
+    $('case-select').value = 'ws5'; fire($('case-select'), 'change');
+    check('terrain: manual ws5 selection shows the checkbox, on by default, with caption',
+      visible('terrain-check') && sim.terrain && $('terrain-check').checked && $('terrain-note').style.display !== 'none' && /500 m.*2000 m/.test($('terrain-note').textContent), `"${$('terrain-note').textContent}"`);
+    $('preset-select').value = 'mountain'; fire($('preset-select'), 'change'); await sleep(50);
+    check('terrain: mountain preset turns it on, menu not (custom)', sim.terrain && sel.value === 'mountain' && ![...sel.options].some(o => o.value === 'custom'));
+    $('terrain-check').checked = false; fire($('terrain-check'), 'change'); await sleep(30);
+    check('terrain: unchecking turns it off, caption hidden, menu shows (custom)', !sim.terrain && sel.value === 'custom' && $('terrain-note').style.display === 'none');
+    $('preset-select').value = 'mountain'; fire($('preset-select'), 'change'); await sleep(50);
+    check('terrain: re-applying the mountain preset turns it on again', sim.terrain && $('terrain-check').checked && sel.value === 'mountain');
+    $('preset-select').value = 'rossby-wave'; fire($('preset-select'), 'change'); await sleep(50);
+    check('terrain: next preset (no topography) hides it', !visible('terrain-check') && !sim.terrain);
   }
 
   // flat: switch geometry, apply every flat preset (explicit gain honoured), back to the sphere

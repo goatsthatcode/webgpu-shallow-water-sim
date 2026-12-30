@@ -236,6 +236,54 @@ async function main() {
     sim.setView('globe'); sim.setSmooth(false);
   }
 
+  // ---- 8. terrain overlay (T17): ON changes pixels at the mountain only, OFF is the default, no terrain -> nothing
+  {
+    const diffAt = (a, b, w, x, y) => Math.max(...px(a, w, x, y).map((v, k) => Math.abs(v - px(b, w, x, y)[k])));
+    const GS = 401, MW = 720, MH = 360;
+    sim.setTestCase('ws5'); // h_s: 2000 m cone at lon 270 E, lat 30 N, radius 20 deg
+    sim.setDisplayMode(1);
+    check('terrain overlay is off by default (sim API)', sim.terrain === false && sim.terrainInfo?.step === 500);
+    for (const [view, smooth] of [['globe', true], ['map', false], ['map', true]]) {
+      sim.setView(view); sim.setSmooth(smooth);
+      const W = view === 'map' ? MW : GS, H = view === 'map' ? MH : GS;
+      // pixel at the mountain centre (lon 270, lat 30) and one at the antipode region (lon 90, lat -30)
+      let at, away;
+      if (view === 'map') { at = [Math.round(0.75 * W), Math.round((90 - 30) / 180 * H)]; away = [Math.round(0.25 * W), Math.round((90 + 30) / 180 * H)]; }
+      else { sim.camera.set({ lon: 270, lat: 30, roll: 0, dist: 3.2 }); at = [200, 200]; away = null; }
+      sim.setTerrain(false); const off = await renderSim(sim, W, H);
+      sim.setTerrain(true);  const on  = await renderSim(sim, W, H);
+      sim.setTerrain(false);
+      const dAt = diffAt(on, off, W, ...at);
+      let msg = `view ${view} smooth ${smooth}: pixel at mountain centre differs by ${dAt}/255`;
+      let ok = dAt > 8;
+      if (away) { const d = diffAt(on, off, W, ...away); ok = ok && d === 0; msg += `, opposite-side pixel by ${d}`; }
+      else {
+        sim.camera.set({ lon: 90, lat: -30, roll: 0, dist: 3.2 });
+        sim.setTerrain(false); const off2 = await renderSim(sim, W, H);
+        sim.setTerrain(true);  const on2  = await renderSim(sim, W, H); sim.setTerrain(false);
+        let nd = 0; for (let i = 0; i < off2.length; i++) if (off2[i] !== on2[i]) nd++;
+        ok = ok && nd === 0; msg += `, globe facing the opposite side: ${nd} differing bytes of ${off2.length}`;
+      }
+      // fraction of the image touched stays small (contours + tint, not a full-frame effect)
+      let nd = 0; for (let i = 0; i < off.length; i += 4) if (off[i] !== on[i] || off[i + 1] !== on[i + 1] || off[i + 2] !== on[i + 2]) nd++;
+      msg += `, ${(100 * nd / (W * H)).toFixed(1)}% of pixels changed`;
+      check(`terrain overlay on vs off (${view}, smooth ${smooth})`, ok && nd > 0 && nd < 0.4 * W * H, msg);
+    }
+    // a case without topography: the flag is ignored (info null, nothing drawn even with terrain forced on)
+    sim.setTestCase('rh4'); sim.setDisplayMode(1);
+    check('no-terrain case reports no terrainInfo', sim.terrainInfo === null);
+    for (const view of ['globe', 'map']) {
+      sim.setView(view); sim.setSmooth(true);
+      sim.camera.set({ lon: 270, lat: 30, roll: 0, dist: 3.2 });
+      const W = view === 'map' ? MW : GS, H = view === 'map' ? MH : GS;
+      sim.setTerrain(false); const off = await renderSim(sim, W, H);
+      sim.setTerrain(true);  const on  = await renderSim(sim, W, H); sim.setTerrain(false);
+      let nd = 0; for (let i = 0; i < off.length; i++) if (off[i] !== on[i]) nd++;
+      check(`no overlay for a test case without terrain (${view})`, nd === 0, `${nd} differing bytes`);
+    }
+    sim.setTestCase('ws5'); sim.setView('globe'); sim.setSmooth(false);
+  }
+
   check('no WebGPU validation errors', errors.length === 0, errors.slice(0, 3).join(' | '));
   log('\nRESULT: ' + (failed ? `FAIL (${failed})` : 'PASS'));
 }

@@ -5,6 +5,7 @@
 // Map: the canvas is 2:1 (view.aspect), x = longitude 0..360 deg left to right, y = latitude
 // with NORTH AT THE TOP (uv.y = 0 is the north pole), so the row index is flipped relative to
 // the buffer (row 0 = south). Nearest-cell lookup by default, bilinear when View.misc.x = 1.
+// Optional terrain overlay (sphere-display.wgsl) under the graticule.
 // A faint graticule (every 30 deg) is drawn for orientation.
 
 @fragment
@@ -20,6 +21,11 @@ fn fs(in: VertOut) -> @location(0) vec4f {
 
   let phi = (0.5 - in.uv.y) * PI;
   var col = display_color(sample_raw(in.uv.x, phi));
+  // Terrain overlay (View.misc.w > 0, uniform flag so the derivative stays in uniform control flow).
+  if (view.misc.w > 0.0) {
+    let hs = sample_src(in.uv.x, phi, 1u);
+    col = terrain_overlay(col, hs, fwidth(hs));
+  }
   if (on_grid) { col = mix(col, vec3f(1.0), 0.12); }
   return vec4f(col, 1.0);
 }

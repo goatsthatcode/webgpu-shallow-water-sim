@@ -12,7 +12,7 @@
 // State layout read here (written by src/schemes/spectral-swe.js after every tick), blocks of
 // width*height f32 (width = nlon, height = nlat), row-major [j*nlon + i], j = 0 SOUTHERNMOST,
 // column i at longitude 2 pi i / nlon:
-//   block 0 = h (m, free surface), block 3 = zeta (1/s).
+//   block 0 = h (m, free surface), block 3 = zeta (1/s), block 4 = surface height h_s (m, terrain overlay).
 //
 // Display modes (Params.mode):
 //   0 — h anomaly:  (h − h_ref)   / H_SCALE   · gain/5     h_ref = Params.h_ref = area-mean h of the IC (m)
@@ -58,6 +58,7 @@
 //   right.xyz, up.xyz, fwd.xyz : camera basis in world coordinates (x toward lon 0, y toward lon 90E, z north)
 //   up.w   : tan(fov/2) (vertical)       fwd.w  : camera distance from the centre (sphere radius = 1)
 //   misc.x : 1 = bilinear sampling       misc.y : graticule opacity       misc.z : canvas aspect (w/h)
+//   misc.w : terrain overlay: contour spacing in metres of h_s (0 = overlay off, the default)
 struct View {
   right: vec4f,
   up:    vec4f,
@@ -101,8 +102,9 @@ fn colormap(t: f32) -> vec3f {
 }
 
 // Raw field value of the active mode at grid index k (row-major, j = 0 south).
-fn raw_at(k: u32) -> f32 {
+fn raw_at(k: u32, src: u32) -> f32 {
   let n = params.width * params.height;
+  if src == 1u { return field[4u * n + k]; } // surface height h_s (terrain overlay)
   if params.mode == 1u { return field[3u * n + k]; }
   if params.mode == 6u { return tracer[k]; }
   if params.mode == 7u { return precip[k]; }
@@ -139,30 +141,34 @@ fn row_lat(j: u32) -> f32 {
 }
 
 // Raw value on row j at fractional column x in [0, nlon) (linear in longitude, wraps).
-fn ring_at(j: u32, x: f32) -> f32 {
+fn ring_at(j: u32, x: f32, src: u32) -> f32 {
   let nlon = params.width;
   let x0 = floor(x);
   let fx = x - x0;
   let i0 = u32(x0) % nlon;
   let i1 = (i0 + 1u) % nlon;
-  return mix(raw_at(j * nlon + i0), raw_at(j * nlon + i1), fx);
+  return mix(raw_at(j * nlon + i0, src), raw_at(j * nlon + i1, src), fx);
 }
 
-fn ring_mean(j: u32) -> f32 {
+fn ring_mean(j: u32, src: u32) -> f32 {
   let nlon = params.width;
   var s = 0.0;
-  for (var i = 0u; i < nlon; i++) { s += raw_at(j * nlon + i); }
+  for (var i = 0u; i < nlon; i++) { s += raw_at(j * nlon + i, src); }
   return s / f32(nlon);
 }
 
 // Raw field value at longitude fraction u (u = lon / 2 pi, any real; wraps) and latitude phi (radians).
-fn sample_raw(u: f32, phi: f32) -> f32 {
+fn sample_raw(u: f32, phi: f32) -> f32 { return sample_src(u, phi, 0u); }
+
+// Same with the source selected: src 0 = the active display mode's field (nearest or bilinear per
+// View.misc.x), src 1 = surface height h_s, always bilinear (smooth contours in the map's nearest mode too).
+fn sample_src(u: f32, phi: f32, src: u32) -> f32 {
   let nlon = params.width;
   let nlat = params.height;
-  if (view.misc.x < 0.5) {
+  if (src == 0u && view.misc.x < 0.5) {
     let i  = min(u32(clamp(u, 0.0, 1.0) * f32(nlon)), nlon - 1u);
     let jf = clamp(round(((phi + 0.5 * PI) / PI) * f32(nlat) - 0.5), 0.0, f32(nlat - 1u));
-    return raw_at(u32(jf) * nlon + i);
+    return raw_at(u32(jf) * nlon + i, 0u);
   }
   let x    = fract(u) * f32(nlon);
   let last = nlat - 1u;
@@ -170,11 +176,11 @@ fn sample_raw(u: f32, phi: f32) -> f32 {
   let latN = row_lat(last);
   if (phi <= latS) { // south cap: outer row -> its mean at the pole
     let t = clamp((latS - phi) / (latS + 0.5 * PI), 0.0, 1.0);
-    return mix(ring_at(0u, x), ring_mean(0u), t);
+    return mix(ring_at(0u, x, src), ring_mean(0u, src), t);
   }
   if (phi >= latN) { // north cap
     let t = clamp((phi - latN) / (0.5 * PI - latN), 0.0, 1.0);
-    return mix(ring_at(last, x), ring_mean(last), t);
+    return mix(ring_at(last, x, src), ring_mean(last, src), t);
   }
   var lo = 0u;
   var hi = last;
@@ -184,7 +190,7 @@ fn sample_raw(u: f32, phi: f32) -> f32 {
   }
   let l0 = row_lat(lo);
   let fy = (phi - l0) / (row_lat(hi) - l0);
-  return mix(ring_at(lo, x), ring_at(hi, x), fy);
+  return mix(ring_at(lo, x, src), ring_at(hi, x, src), fy);
 }
 
 // Graticule line coverage for a distance d (degrees) to the nearest line, px = degrees per pixel.
@@ -192,3 +198,34 @@ fn sample_raw(u: f32, phi: f32) -> f32 {
 fn grid_line(d: f32, px: f32) -> bool { return d < 0.6 * px; }
 // Globe: antialiased line, ~1.2 px wide, coverage in 0..1.
 fn grid_line_aa(d: f32, px: f32) -> f32 { return clamp(0.5 + (0.6 * px - d) / max(px, 1e-6), 0.0, 1.0); }
+
+// ---- Terrain overlay (T17) ---------------------------------------------------------------------
+// Drawn over the field colour when View.misc.w > 0 (= contour spacing in m): a translucent warm tint that
+// grows with h_s, thin contour lines at every multiple of the spacing (500, 1000, ... m; WS5's cone peaks at
+// 2000 m) and a brighter outline of the whole footprint at TERRAIN_EDGE (50 m). Lines are antialiased with
+// the screen-space gradient of h_s (fwidth), so they stay ~1.2 px wide at any zoom. Constant strength.
+// Where h_s = 0 everywhere (other test cases) nothing is drawn even with the flag on.
+const TERRAIN_EDGE: f32 = 50.0;
+const TERRAIN_TINT: vec3f = vec3f(0.86, 0.52, 0.20);
+const TERRAIN_LINE: vec3f = vec3f(1.00, 0.80, 0.42);
+const TERRAIN_RIM:  vec3f = vec3f(1.00, 0.96, 0.88);
+
+// Antialiased line coverage for |h_s - level| = dist metres at gradient fw metres per pixel (1.2 px wide).
+fn terrain_line(dist: f32, fw: f32) -> f32 {
+  return clamp(0.6 - dist / max(fw, 1e-3) + 0.5, 0.0, 1.0);
+}
+
+// col: field colour; hs: sampled h_s (m); fw: fwidth(hs) (taken by the caller in uniform control flow).
+fn terrain_overlay(col: vec3f, hs: f32, fw: f32) -> vec3f {
+  let step = view.misc.w;
+  if (step <= 0.0) { return col; }
+  var c = col;
+  let tint = smoothstep(0.0, 1.0, clamp(hs / (4.0 * step), 0.0, 1.0)) * 0.30
+           * smoothstep(0.0, TERRAIN_EDGE, hs);
+  c = mix(c, TERRAIN_TINT, tint);
+  let k = round(hs / step);
+  let lines = select(0.0, terrain_line(abs(hs - k * step), fw), k >= 1.0);
+  c = mix(c, TERRAIN_LINE, 0.85 * lines);
+  c = mix(c, TERRAIN_RIM, 0.90 * terrain_line(abs(hs - TERRAIN_EDGE), fw));
+  return c;
+}

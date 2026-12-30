@@ -130,6 +130,7 @@ for (const [lo, la, roll] of [[0, 0, 0], [180, 0, 0], [-120.5, 33.3, 0], [45, 60
   check('uniform: 16 floats, basis + fov + dist + flags',
     u.length === 16 && near(u[0], b.right[0], 1e-6) && near(u[5], b.up[1], 1e-6) && near(u[7], FOV_TAN, 1e-6)
     && near(u[10], b.fwd[2], 1e-6) && near(u[11], 3.2, 1e-6) && u[12] === 1 && u[14] === 2 && u[13] > 0);
+  check('uniform: terrain contour spacing in slot 15 (default 0 = off)', u[15] === 0 && viewUniform(cam, { terrain: 500 })[15] === 500);
   check('graticule fainter when zoomed out', graticuleOpacity(8) < graticuleOpacity(3.2) && graticuleOpacity(3.2) < graticuleOpacity(1.25));
 }
 

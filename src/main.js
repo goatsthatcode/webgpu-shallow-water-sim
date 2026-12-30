@@ -46,6 +46,9 @@ const viewSep       = document.getElementById('view-sep');
 const smoothCheck   = document.getElementById('smooth-check');
 const smoothLabel   = document.getElementById('smooth-label');
 const smoothSep     = document.getElementById('smooth-sep');
+const terrainCheck  = document.getElementById('terrain-check');
+const terrainLabel  = document.getElementById('terrain-label');
+const terrainNote   = document.getElementById('terrain-note');
 const rotateCheck   = document.getElementById('rotate-check');
 const rotateLabel   = document.getElementById('rotate-label');
 
@@ -346,6 +349,7 @@ function applyPresetControls(sim, g, p) {
   // Explicit gain wins over defaultGainFor(display) (applied by the display change above); without one the
   // display / case default stays.
   if (p.gain !== undefined) { sim.setGain(p.gain); syncGain(sim); }
+  if (p.terrain !== undefined) applyTerrainUI(sim, p.terrain);
   if (p.view !== undefined && sim.views?.some(v => v.id === p.view)) { viewSelect.value = p.view; fire(viewSelect, 'change'); }
   if (p.camera && sim.views) {
     const c = p.camera;
@@ -424,6 +428,18 @@ function applyGeometryUI(sim) {
 
 // View control (geometry.views: sphere map / globe): shown only for geometries that provide views.
 // The canvas aspect follows the active view (map 2:1, globe 1:1); the simulation is not touched.
+// Terrain overlay (T17): the checkbox exists only while the geometry's current test case has topography
+// (geometry.terrainInfo = { step, max } or null). Moving to a case with terrain turns it on, other cases off.
+function applyTerrainUI(sim, enable) {
+  const info = sim.terrainInfo;
+  if (enable !== undefined) sim.setTerrain(enable && !!info);
+  if (!info) sim.setTerrain(false);
+  terrainLabel.style.display = info && sim.views ? '' : 'none';
+  terrainCheck.checked = sim.terrain;
+  terrainNote.textContent = info ? `terrain: contours every ${info.step} m, max ${info.max} m` : '';
+  terrainNote.style.display = info && sim.views && sim.terrain ? '' : 'none';
+}
+
 function applyViewUI(sim) {
   const views = sim.views;
   const show = (el, on) => { el.style.display = on ? '' : 'none'; };
@@ -435,6 +451,7 @@ function applyViewUI(sim) {
   }
   show(smoothLabel, !!views); show(smoothSep, !!views); show(rotateLabel, sim.usesCamera);
   smoothCheck.checked = sim.smooth;
+  applyTerrainUI(sim);
   rotateCheck.checked = sim.camera.autoRotate;
   canvasEl.height = Math.round(CANVAS_W / sim.aspect);
   canvasEl.classList.toggle('camera-view', sim.usesCamera);
@@ -615,6 +632,7 @@ async function main() {
     applyViewUI(sim);
   });
   smoothCheck.addEventListener('change', () => sim.setSmooth(smoothCheck.checked));
+  terrainCheck.addEventListener('change', () => applyTerrainUI(sim, terrainCheck.checked));
   rotateCheck.addEventListener('change', () => { sim.camera.autoRotate = rotateCheck.checked; });
   attachCameraControls(canvasEl, sim.camera, { isActive: () => sim.usesCamera, onChange: () => { dirty = true; } });
 
@@ -628,6 +646,7 @@ async function main() {
     syncGain(sim);
     applyHLabels(sim);         // the depth slider is remembered per case (sphere: bump, kelvin)
     applyHiddenControls(sim);  // visibility can depend on the case (sigma: bump; depth: bump, kelvin)
+    applyTerrainUI(sim, true); // overlay on by default for cases with topography, checkbox hidden otherwise
   });
 
   evapSlider.addEventListener('input', () => {

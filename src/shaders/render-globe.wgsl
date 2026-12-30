@@ -13,6 +13,7 @@
 //  - limb darkening: shade = mix(0.30, 1, n.v^0.4)  (exactly 1 at the disc centre, so the centre pixel
 //    equals the map colour; tests/globe-gpu.html relies on it),
 //  - a thin atmosphere: a blue rim term inside the limb plus an exponential glow outside it,
+//  - terrain overlay (View.misc.w > 0, see sphere-display.wgsl), drawn under the limb darkening and graticule,
 //  - 30 degree graticule, antialiased, opacity from the camera (fainter when zoomed out), faded near
 //    the limb and where meridians converge to less than a few pixels spacing (no pole star).
 
@@ -43,6 +44,14 @@ fn fs(in: VertOut) -> @location(0) vec4f {
   let px_lon = fwidth(dlon);
   let px_lat = fwidth(dlat);
 
+  // Terrain overlay gradient (before the early return below: derivatives need uniform control flow).
+  var hs = 0.0;
+  var hs_fw = 0.0;
+  if (view.misc.w > 0.0) {
+    hs = sample_src(fract(lon_deg / 360.0), radians(lat_deg), 1u);
+    hs_fw = fwidth(hs);
+  }
+
   // Outside: space plus the atmosphere glow (continuous with the inside rim term at b = 1).
   let glow = exp(-(max(b, 1.0) - 1.0) * 28.0);
   let outside = SPACE + ATMO * 0.50 * glow;
@@ -50,6 +59,10 @@ fn fs(in: VertOut) -> @location(0) vec4f {
 
   let nv = clamp(dot(p, -dir), 0.0, 1.0);
   var col = display_color(sample_raw(fract(atan2(p.y, p.x) / (2.0 * PI)), asin(clamp(p.z, -1.0, 1.0))));
+
+  if (view.misc.w > 0.0) {
+    col = terrain_overlay(col, hs, hs_fw);
+  }
 
   let facing = smoothstep(0.04, 0.30, nv);
   let lon_ok = 1.0 - smoothstep(3.0, 8.0, px_lon);

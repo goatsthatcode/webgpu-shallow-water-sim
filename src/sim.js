@@ -48,6 +48,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   const camera = createCamera();
   let viewDef = null;
   let smooth = false;
+  let terrain = false; // terrain overlay (T17); drawn only if the test case has topography (geometry.terrainInfo)
   function selectView(id) {
     viewDef = geometry.views?.find(v => v.id === id) ?? null;
     smooth = viewDef?.smooth ?? false;
@@ -160,7 +161,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   }
 
   function render(encoder, view) {
-    renderer.draw(encoder, view, scheme.readBuf, viewDef && camera.uniform({ aspect: viewDef.aspect, interp: smooth }));
+    renderer.draw(encoder, view, scheme.readBuf, viewDef && camera.uniform({ aspect: viewDef.aspect, interp: smooth, terrain: terrain ? (geometry.terrainInfo?.step ?? 0) : 0 }));
   }
 
   function reset() {
@@ -235,6 +236,9 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     get readBuf()  { return scheme.readBuf; }, // state buffer index the renderer reads (tests)
     get smooth()   { return smooth; },
     setSmooth(v)   { smooth = !!v; },
+    get terrain()  { return terrain; },
+    setTerrain(v)  { terrain = !!v; },
+    get terrainInfo() { return geometry.terrainInfo ?? null; },
     get scheme()   { return schemeName; },
     get testCase() { return geometry.testCase; },
     setF(v)          { f = v; },

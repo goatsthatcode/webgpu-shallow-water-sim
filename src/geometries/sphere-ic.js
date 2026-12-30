@@ -15,10 +15,12 @@ const DAY = 86400;
 // module stays importable under plain node (the scheme module imports .wgsl). The test cross-checks.
 export const SPHERE_EARTH = { a: 6.37122e6, Omega: 7.292e-5, g: 9.80616 };
 
+// terrain (optional): the case has topography h_s != 0; { step, max } in metres = overlay contour spacing and
+// peak height (UI caption). The overlay itself reads h_s from the state buffer.
 export const TEST_CASES = [
   { id: 'ws2',          label: 'WS2: steady zonal flow' },
   { id: 'ws2-tilt',     label: 'WS2: steady flow, tilted 45°' },
-  { id: 'ws5',          label: 'WS5: flow over a mountain' },
+  { id: 'ws5',          label: 'WS5: flow over a mountain', terrain: { step: 500, max: 2000 } },
   { id: 'bump',         label: 'height bump, resting sphere' },
   { id: 'rh4',          label: 'Rossby-Haurwitz wave R=4' },
   { id: 'kelvin',       label: 'equatorial bump (Kelvin wave)' },

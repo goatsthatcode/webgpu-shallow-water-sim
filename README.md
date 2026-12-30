@@ -213,6 +213,7 @@ Controls are hidden, not greyed out, when a geometry does not use them. The tabl
 | display | see below | h anomaly | |
 | gain | flat 1–40; sphere 1–200 | flat 5 (8 for the precipitation-rate display); sphere per case (bump 25, WS2/WS5 5, Kelvin 200 for h and 40 for vorticity, moisture modes 5) | Colormap amplification; resets to a readable default when the display mode or test case changes |
 | smooth | on/off | map off, globe on | Sphere only. Bilinear interpolation between grid points (removes the blocky look) |
+| terrain | on/off | on for WS5 and the `mountain` preset | Sphere, test cases with topography only (WS5; hidden otherwise). Overlay on map and globe: warm translucent tint, contour lines every 500 m and a white outline of the footprint (50 m) of the surface height h_s, with a one-line caption under the status text. Display only; does not change the simulation |
 | auto-rotate | on/off | off | Globe only. Spins the globe at 8 degrees per second |
 
 **Display modes** (flat, 1-slab shows modes 0-2 and 6-8; 2-slab adds 3-5; the sphere shows 0, 1, 2 and 6-8; modes 6-8 are hidden when moisture is off):

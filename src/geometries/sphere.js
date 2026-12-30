@@ -40,6 +40,7 @@ const gainOf = (tc, mode) => { const v = DEFAULT_GAIN[tc] ?? 5; return typeof v 
 //   depth        H slider = resting depth of bump / kelvin   sigma  bump width slider
 //   view         'map' | 'globe'      camera { lon, lat, distance } globe camera (deg, distance from centre in radii)
 //   gain         explicit display gain (else defaultGainFor(display))
+//   terrain      true/false: terrain overlay on/off (default: on iff the case has topography)
 //   restoreDefaults  call geometry.restoreDefaults() first (per-case depths back to CASE_DEPTH)
 // Numbers behind the choices: tests/sphere-demos.test.mjs (T11a report).
 const SPEED = 'speed-slider';
@@ -74,6 +75,7 @@ const PRESETS = [
     testCase: 'galewsky-sym', omega: 1, values: { [SPEED]: 4 }, display: 1, moisture: false,
     view: 'globe', camera: { lon: 90, lat: 0, distance: 3.2 } },
   { id: 'mountain', label: 'flow over a mountain (WS5)',
+    terrain: true, // overlay the mountain
     description: 'A 20 m/s westerly hits a 2 km mountain at 30N, 90W (vorticity): an anticyclone (dark) sits over the mountain and a Rossby wave train spreads downstream (east) and around the globe.',
     testCase: 'ws5', omega: 1, values: { [SPEED]: 4 }, display: 1, moisture: false,
     view: 'globe', camera: { lon: -90, lat: 35, distance: 3.2 } },
@@ -97,6 +99,7 @@ const PRESETS = [
 //   restoreDefaults()   called by presets with restoreDefaults: true (per-case depths)
 //   latentHeating       { max, step, unit, digits } range of the latent-heating slider (lambda, T8d)
 //   displayModes        [{value, text}] display options valid here (render-sphere.wgsl modes)
+//   terrainInfo         { step, max } of the current case's topography or null (terrain overlay, T17)
 //   testCases/testCase/setTestCase(id)   IC selector (sim.setTestCase resets)
 //   paramOverrides()    extra Params values written every tick (h_ref = area-mean h of the IC, m)
 //   formatTime(t) / statusInfo()   UI text (time in model days)
@@ -209,6 +212,8 @@ export function createSphereGeometry(device) {
       { value: '8', text: 'accumulated precipitation' },
     ],
     testCases: TEST_CASES,
+    // Topography of the current test case ({ step, max } m, see TEST_CASES) or null: drives the UI's terrain checkbox.
+    get terrainInfo() { return TEST_CASES.find(c => c.id === testCase)?.terrain ?? null; },
     get testCase() { return testCase; },
     setTestCase(id) {
       if (!TEST_CASES.some(c => c.id === id)) throw new Error(`unknown sphere test case '${id}'`);
