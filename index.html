@@ -35,9 +35,10 @@
     button.layer-active { border-color: #3af; color: #3af; }
     select { background: #111; border: 1px solid #444; color: #aaa; font-family: monospace; font-size: 13px; padding: 3px 6px; border-radius: 3px; cursor: pointer; }
     select:hover { border-color: #3af; }
+    #preset-desc { font-size: 12px; color: #8ab; max-width: 760px; text-align: center; line-height: 1.4; }
     .geo-hidden { display: none !important; } /* control hidden by the active geometry */
   </style>
-  <script type="module" crossorigin src="/webgpu-shallow-water-sim/assets/index-CFYejQV-.js"></script>
+  <script type="module" crossorigin src="/webgpu-shallow-water-sim/assets/index-yJTlL3NB.js"></script>
 </head>
 <body>
   <canvas id="canvas" width="700" height="700"></canvas>
@@ -84,6 +85,9 @@
       <button id="layer2-btn" class="layer-active">2-slab</button>
     </span>
   </div>
+
+  <!-- Preset description ("what to look for"), filled by main.js from the selected preset's description -->
+  <div id="preset-desc" style="display:none"></div>
 
   <!-- Row 2: physics -->
   <div class="controls-row">
