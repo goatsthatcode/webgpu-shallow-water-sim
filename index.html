@@ -38,11 +38,12 @@
     #preset-desc { font-size: 12px; color: #8ab; max-width: 760px; text-align: center; line-height: 1.4; }
     .geo-hidden { display: none !important; } /* control hidden by the active geometry */
   </style>
-  <script type="module" crossorigin src="/webgpu-shallow-water-sim/assets/index-yJTlL3NB.js"></script>
+  <script type="module" crossorigin src="/webgpu-shallow-water-sim/assets/index-eEgR3nvs.js"></script>
 </head>
 <body>
   <canvas id="canvas" width="700" height="700"></canvas>
   <div id="status">initializing...</div>
+  <div id="terrain-note" style="display:none; font-size: 11px; color: #a86; font-family: monospace;"></div>
 
   <!-- Row 1: playback -->
   <div class="controls-row">
@@ -51,7 +52,7 @@
     <label>
       speed
       <input type="range" id="speed-slider" min="1" max="30" step="1" value="2" style="width:110px">
-      <span class="val" id="speed-val">2</span><span class="dim">steps/frame</span>
+      <span class="val" id="speed-val">2</span><span class="dim" id="speed-unit">steps/frame</span>
     </label>
     <span class="dim">|</span>
     <button id="reset-btn">reset</button>
@@ -59,6 +60,11 @@
     <label>
       geometry
       <select id="geometry-select"></select>
+    </label>
+    <span class="dim">|</span>
+    <label id="resolution-label" title="Spectral resolution of the sphere (triangular truncation T and Gaussian grid). Changing it restarts the run at t = 0 on the new grid but keeps the test case, display, view, moisture, forcing and slider settings. Cost per model day grows with T (T85 costs about 5-6× T42 on a desktop GPU, up to ~10× where the GPU is already busy at T42); the speed slider keeps its model time per frame (speed × 600 s), so higher resolutions run more, shorter steps per frame (dt 600 / 400 / 300 s).">
+      resolution
+      <select id="resolution-select"></select>
     </label>
     <span class="dim">|</span>
     <label id="case-label" style="display:none" title="Initial condition (sphere only). Changing it resets. WS2/WS5 are Williamson et al. (1992) cases 2 and 5; the bump case uses the sigma slider for its width.">
@@ -156,6 +162,9 @@
     <label id="smooth-label" style="display:none" title="Bilinear interpolation of the raw fields between grid points (removes the blocky look; the map's default is off, the globe's on).">
       <input type="checkbox" id="smooth-check"> smooth
     </label>
+    <label id="terrain-label" style="display:none" title="Sphere, test cases with topography (WS5): shade the mountain and draw contour lines of its height (every 500 m) and its footprint. Display only; does not change the simulation.">
+      <input type="checkbox" id="terrain-check"> terrain
+    </label>
     <label id="rotate-label" style="display:none" title="Slowly spin the globe (8 degrees per second).">
       <input type="checkbox" id="rotate-check"> auto-rotate
     </label>
@@ -223,6 +232,69 @@
       latent heating λ <span class="hint" id="lambda-hint">(depth per unit q)</span>
       <input type="range" id="lambda-slider" min="0" max="0.1" step="0.005" value="0" style="width:90px">
       <span class="val" id="lambda-val">0</span>
+    </label>
+  </div>
+
+  <!-- Row 6: radiative forcing (sphere only; the sub-controls show while "forcing" is on, see main.js / sim.hiddenControls) -->
+  <div class="controls-row">
+    <label id="forcing-label" title="Radiative forcing (sphere): the layer relaxes toward a height field set by the sunlight (warm where the sun is high, cold where it is low), and the wind is slowly damped. From rest this spins up zonal jets. Off: the plain free shallow-water model.">
+      <input type="checkbox" id="forcing-check"> forcing
+    </label>
+    <span class="dim">|</span>
+    <label id="fmode-label" title="Where the sun shines. Zonal mean: the day-averaged sunlight of a spinning planet, the same at every longitude (gives Earth-like jets). Point sun: a fixed sun over one spot, a permanent hot day side and cold night side (tidally locked planet).">
+      sun
+      <select id="fmode-select">
+        <option value="zonal-mean">zonal mean (spinning)</option>
+        <option value="point-sun">point sun (locked)</option>
+      </select>
+    </label>
+    <span class="dim">|</span>
+    <label id="season-label" title="Season: latitude of the sun at noon, from -30 (southern summer) to +30 degrees (northern summer); 0 = equinox. At the solstice the winter hemisphere gets one strong jet.">
+      season <span class="hint">(declination, °)</span>
+      <input type="range" id="season-slider" min="-30" max="30" step="0.5" value="0" style="width:90px">
+      <span class="val" id="season-val">0.0</span>
+    </label>
+    <span class="dim">|</span>
+    <label id="sunlon-label" title="Longitude of the point sun (degrees east, 0..360). Only for the point-sun mode. With the diurnal cycle on, the sun moves from here (this is its longitude at t = 0; moving the slider later puts the sun there at once).">
+      sun lon <span class="hint">(°E)</span>
+      <input type="range" id="sunlon-slider" min="0" max="360" step="5" value="180" style="width:90px">
+      <span class="val" id="sunlon-val">180</span>
+    </label>
+    <span class="dim">|</span>
+    <label id="deltah-label" title="Strength of the heating: the equilibrium height difference (m) between the warmest and coldest places at equinox (equator minus pole). About 9 m/s of jet per 1000 m. Limited to 0.6 x the mean depth so the layer never empties.">
+      ΔH <span class="hint">(contrast, m)</span>
+      <input type="range" id="deltah-slider" min="0" max="3000" step="50" value="3000" style="width:90px">
+      <span class="val" id="deltah-val">3000</span>
+    </label>
+    <span class="dim">|</span>
+    <label id="taurad-label" title="Radiative relaxation time (days): how fast the height field is pulled toward the sun-driven equilibrium. Short = strong, fast response.">
+      τ<sub>rad</sub> <span class="hint">(days)</span>
+      <input type="range" id="taurad-slider" min="0.25" max="60" step="0.25" value="10" style="width:90px">
+      <span class="val" id="taurad-val">10</span>
+    </label>
+    <span class="dim">|</span>
+    <label id="taudrag-label" title="Linear drag time (days): the wind decays e-fold in this time (surface friction). Short drag = weaker jets. The slider's far right end (100) switches the drag off.">
+      τ<sub>drag</sub> <span class="hint">(days, 100 = off)</span>
+      <input type="range" id="taudrag-slider" min="0.25" max="100" step="0.25" value="20" style="width:90px">
+      <span class="val" id="taudrag-val">20</span>
+    </label>
+    <span class="dim">|</span>
+    <label id="couple-label" title="Moisture follows the temperature: the saturation humidity uses the forced, evolving temperature (the height field) instead of a fixed warm-equator profile, so evaporation and rain follow the warm belt as the sun moves. Needs moisture on.">
+      <input type="checkbox" id="couple-check"> couple moisture to temperature
+    </label>
+  </div>
+
+  <!-- Row 7: diurnal cycle (T13b; sphere, forcing on, point-sun mode only: see sim.hiddenControls) -->
+  <div class="controls-row">
+    <label id="diurnal-label" title="Diurnal cycle: the point sun moves WEST across the planet (as on Earth), one lap per day length, so the warm patch follows it around instead of sitting on one spot. The response is only large when the relaxation time is not much longer than the day (try tau_rad about 1 day or less).">
+      <input type="checkbox" id="diurnal-check"> diurnal cycle (moving sun)
+    </label>
+    <span class="dim">|</span>
+    <label id="daylen-label" title="Length of the solar day: time for the sun to circle the planet once, in hours (3 to 240; 24 = Earth). The 'sun lon' slider is the longitude at t = 0 (and where the sun is right now when you move it). The speed slider sets model time per frame: at speed 1 a 24 h day takes about 2.4 s at 60 fps.">
+      day length <span class="hint">(hours)</span>
+      <input type="range" id="daylen-slider" min="3" max="240" step="1" value="24" style="width:90px">
+      <span class="val" id="daylen-val">24</span>
+      <span class="hint">sun at <span id="sunnow-val">180</span>°E</span>
     </label>
   </div>
 
