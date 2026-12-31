@@ -11,6 +11,8 @@
 //   5. Williamson 2 (alpha = 0, pi/4), 720 steps at dt = 600 s through the scheme interface (tick).
 //   6. Williamson 5, 15 days, vs tests/swe-sphere-ws5-day15.json; mass drift on grid quadrature.
 //   7. Timing: per-step GPU time at T42 and dispatch count.
+//   8. (T18) T63 (96x256, dt 400 s) and T85 (128x256, dt 300 s), the other resolutions of src/geometries/sphere.js:
+//      IC analysis vs CPU, one RK4 step vs CPU, WS2 (alpha = pi/4) 5 days, WS5 1 day vs CPU f64 + mass drift, timing.
 // Prints PASS/FAIL per check and a final "RESULT: PASS|FAIL|ERROR". Any WebGPU validation /
 // uncaptured error marks the run FAIL. Query ?quick=1 skips the long runs.
 import { createSHT } from '../src/spectral/sht.js';
@@ -18,6 +20,7 @@ import { createSHTCPU } from '../src/spectral/sht-cpu.js';
 import { buildLegendre, specIndex } from '../src/spectral/legendre-cpu.js';
 import { EARTH, DAY, createSWESphereCPU } from '../src/spectral/swe-sphere-cpu.js';
 import { createSpectralSWE } from '../src/schemes/spectral-swe.js';
+import { RESOLUTIONS } from '../src/geometries/sphere.js';
 const quick = new URLSearchParams(location.search).has('quick');
 
 const out = document.getElementById('out');
@@ -335,6 +338,74 @@ async function main() {
       info(`throughput: ${n} steps in one submission (tick(enc, ${per}) x ${n / per}): ${((performance.now() - t0) / n).toFixed(3)} ms/step`);
     }
     sch.destroy(); bufs.forEach((b) => b.destroy());
+  }
+
+  // ------------------------------------------------------------------ 8. other resolutions (T18)
+  for (const R of RESOLUTIONS.filter((r) => r.id !== 'T42')) {
+    const { T: Tr, nlat: nla, nlon: nlo, dt: dtr } = R, NGr = nla * nlo;
+    log(`\n== 8. ${R.id} (${nla}x${nlo}, dt = ${dtr} s): GPU vs CPU ==`);
+    const mkSWr = () => createSWESphereCPU({ T: Tr, nlat: nla, nlon: nlo, filter: FILTER });
+    const mkBufsR = () => [0, 1].map(() => device.createBuffer({ size: NGr * 6 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC }));
+    const upload = (bufs, sw, ic) => { const d = new Float32Array(6 * NGr); d.set(ic.grid.h, 0); d.set(ic.grid.u, NGr); d.set(ic.grid.v, 2 * NGr); if (ic.grid.hs) d.set(ic.grid.hs, 4 * NGr); d.set(sw.fGrid, 5 * NGr); device.queue.writeBuffer(bufs[0], 0, d); };
+    const mkSch = (bufs) => createSpectralSWE(device, { bufs, nx: nlo, ny: nla, T: Tr, dt: dtr });
+    const sw = mkSWr(), ic = sw.makeIC('ws5'), w = sw.sht.legendre.w;
+    const integR = (f) => { let s = 0; for (let j = 0; j < nla; j++) for (let i = 0; i < nlo; i++) s += w[j] / nlo * f[j * nlo + i]; return s; };
+    // IC analysis
+    let bufs = mkBufsR(); upload(bufs, sw, ic);
+    let sch = mkSch(bufs);
+    const { SF: SFr, buffers: Br } = sch.debug;
+    const st0 = split3(await readback(Br.state, 3 * SFr), SFr), pb = (await readback(Br.cas, 1, SFr))[0];
+    check(`${R.id} WS5: PhiBar rel`, Math.abs(pb - ic.PhiBar) / ic.PhiBar, 1e-6);
+    check(`${R.id} WS5: zeta spectrum vs CPU`, rel(st0.zeta, ic.state.zeta), 1e-5);
+    check(`${R.id} WS5: Phi' spectrum vs CPU`, rel(st0.phi, ic.state.phi), 1e-5);
+    check(`${R.id} WS5: Phi_s spectrum vs CPU`, rel(await readback(Br.cas, SFr), ic.phisSpec), 1e-5);
+    check(`${R.id} WS5: output h vs CPU heightGrid(state0)`, rel(await readback(bufs[0], NGr), sw.heightGrid(ic.state)), 2e-6); // f32 h ~ 6000 m: 1 ulp = 5e-4 m = 8e-8
+    // one RK4 step from the T7a perturbed state, installed exactly on both sides
+    {
+      const st = { zeta: Float64Array.from(ic.state.zeta), delta: Float64Array.from(ic.state.delta), phi: Float64Array.from(ic.state.phi), t: 0 };
+      for (const q of ['zeta', 'delta', 'phi']) for (let i = 0; i < st[q].length; i++) st[q][i] += 1e-3 * rnd() * (q === 'phi' ? 1e3 : 1e-5);
+      st.phi[0] = st.phi[1] = 0;
+      const s32 = f32state(st);
+      sch.debug.loadCase({ PhiBar: sw.PhiBar, phisSpec: sw.phisSpec, phisGrid: sw.phisGrid, fGrid: sw.fGrid });
+      sch.debug.loadState(s32);
+      run((e) => sch.debug.encodeStep(e, false));
+      check(`${R.id} WS5 + 1e-3 perturbation: state after one RK4 step vs CPU`, relState(split3(await readback(Br.state, 3 * SFr), SFr), sw.rk4Step(s32, dtr)), 2e-5);
+    }
+    sch.destroy(); bufs.forEach((b) => b.destroy());
+    // WS5, 1 model day from the IC: GPU vs CPU f64, mass drift on the grid
+    {
+      const sw1 = mkSWr(), ic1 = sw1.makeIC('ws5');
+      bufs = mkBufsR(); upload(bufs, sw1, ic1); sch = mkSch(bufs);
+      const hsT = Float64Array.from(await readback(sch.debug.buffers.phisGrid, NGr), (x) => x / sw1.g);
+      const depth = (h) => Float64Array.from(h, (x, k) => x - hsT[k]);
+      const m0 = integR(depth(await readback(bufs[0], NGr)));
+      const steps = Math.round(DAY / dtr), t0 = performance.now();
+      await ticks(sch, steps);
+      const gpuMs = performance.now() - t0;
+      const h = await readback(bufs[0], NGr);
+      const t1 = performance.now(), cpu = sw1.heightGrid(sw1.run(ic1.state, dtr, steps));
+      let d2 = 0, r2 = 0; for (let k = 0; k < NGr; k++) { const jj = Math.floor(k / nlo); d2 += w[jj] * (h[k] - cpu[k]) ** 2; r2 += w[jj] * cpu[k] ** 2; }
+      info(`${R.id} WS5 day 1: GPU ${steps} steps ${(gpuMs / 1000).toFixed(2)} s wall (incl. sync), CPU f64 ${((performance.now() - t1) / 1000).toFixed(1)} s`);
+      check(`${R.id} WS5 day 1: normalized l2 of h(GPU) - h(CPU f64)`, Math.sqrt(d2 / r2), 1e-6);
+      check(`${R.id} WS5 day 1: max |h(GPU) - h(CPU)| / max h`, rel(h, cpu), 1e-5);
+      check(`${R.id} WS5 day 1: relative mass drift (grid quadrature, f32 output)`, Math.abs(integR(depth(h)) - m0) / m0, 1e-6);
+      sch.destroy(); bufs.forEach((b) => b.destroy());
+    }
+    // WS2 alpha = pi/4, 5 days
+    {
+      const sw2 = mkSWr(), ic2 = sw2.makeIC('ws2', { alpha: Math.PI / 4 });
+      bufs = mkBufsR(); upload(bufs, sw2, ic2); sch = mkSch(bufs);
+      await ticks(sch, Math.round(5 * DAY / dtr));
+      const h = await readback(bufs[0], NGr), hT = ic2.hExact;
+      let n2 = 0, dd = 0; for (let j = 0; j < nla; j++) for (let i = 0; i < nlo; i++) { const k = j * nlo + i; n2 += w[j] * (h[k] - hT[k]) ** 2; dd += w[j] * hT[k] ** 2; }
+      check(`${R.id} WS2 alpha=pi/4: normalized l2(h) after 5 days`, Math.sqrt(n2 / dd), 1e-4);
+      // timing (informational): throughput with 10 steps per tick
+      const t0 = performance.now(), e = device.createCommandEncoder();
+      for (let k = 0; k < 30; k++) sch.tick(e, 10);
+      device.queue.submit([e.finish()]); await device.queue.onSubmittedWorkDone();
+      info(`${R.id}: ${sch.dispatchesPerStep} dispatches per step; throughput ${((performance.now() - t0) / 300).toFixed(3)} ms/step (300 steps, one submission)`);
+      sch.destroy(); bufs.forEach((b) => b.destroy());
+    }
   }
 
   if (missed.length) { log('\nT7b targets missed (non-gating, f32 limit; see report):'); missed.forEach((m) => info(m)); }

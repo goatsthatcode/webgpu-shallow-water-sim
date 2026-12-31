@@ -23,7 +23,7 @@ The page opens on the **sphere** geometry, **globe** view, the **bump** test cas
 
 Features:
 
-- Spherical SWE: T42 spectral solver (64 x 128 Gaussian grid), RK4, SI units; Williamson test cases 2 and 5 plus Rossby-Haurwitz, equatorial Kelvin, geostrophic-adjustment and Galewsky-jet setups.
+- Spherical SWE: spectral solver at a selectable resolution (T42 64 x 128 default, T63 96 x 256, T85 128 x 256), RK4, SI units; Williamson test cases 2 and 5 plus Rossby-Haurwitz, equatorial Kelvin, geostrophic-adjustment and Galewsky-jet setups.
 - Ray-cast 3D globe (drag, zoom, auto-rotate) and an equirectangular map, both with bilinear sampling option.
 - Flat torus: LF and RK4 schemes, 1-slab or 2-slab, f-plane/beta-plane, thermal relaxation, hyperdiffusion.
 - Moisture tracer with semi-Lagrangian advection, q_sat(T), evaporation, precipitation, accumulated precipitation display and latent-heating feedback.
@@ -72,9 +72,9 @@ The sphere solves the **nonlinear single-layer shallow water equations** in **vo
 
 `(u, v)` are recovered from the streamfunction and velocity potential, `ζ = ∇²ψ`, `δ = ∇²χ`. The prognostic fields are spectral coefficients of ζ, δ and Φ′; h and (u, v) are written back to the grid after every step for rendering and the tracer. Keeping the perturbation Φ′ avoids f32 cancellation on the GPU.
 
-**Method: the spectral transform method.** Fields are expanded in spherical harmonics `Y_l^m = P_l^m(sin φ) e^{imλ}` with triangular truncation at **T42**. The transform is a longitude FFT (WGSL, power-of-two length) followed by a Gauss-Legendre transform in latitude (batched matrix products in WGSL) on a **64 x 128 Gaussian grid** (64 latitudes, 128 longitudes; `T`, `NLAT`, `NLON` are constants at the top of `src/geometries/sphere.js` and must be changed together, e.g. T85 = 85/128/256). Nonlinear products are formed on the grid and transformed back. Why this way: the Laplacian is diagonal in harmonic space (`−l(l+1)/a²`), so ψ, χ and the `∇²` in the divergence equation are exact and cheap; there is no pole singularity and no polar filter; and the Gaussian grid with `nlon ≥ 3T+1`, `nlat ≥ (3T+1)/2` (here 128 ≥ 127, 64 ≥ 63.5) removes aliasing of the quadratic products.
+**Method: the spectral transform method.** Fields are expanded in spherical harmonics `Y_l^m = P_l^m(sin φ) e^{imλ}` with triangular truncation at **T42** by default (**T63** and **T85** selectable, see "Sphere resolution" below). The transform is a longitude FFT (WGSL, power-of-two length) followed by a Gauss-Legendre transform in latitude (batched matrix products in WGSL) on a **64 x 128 Gaussian grid** at T42 (64 latitudes, 128 longitudes; the resolution table `RESOLUTIONS` is at the top of `src/geometries/sphere.js`). Nonlinear products are formed on the grid and transformed back. Why this way: the Laplacian is diagonal in harmonic space (`−l(l+1)/a²`), so ψ, χ and the `∇²` in the divergence equation are exact and cheap; there is no pole singularity and no polar filter; and the Gaussian grid with `nlon ≥ 3T+1`, `nlat ≥ (3T+1)/2` (T42: 128 ≥ 127, 64 ≥ 63.5) removes aliasing of the quadratic products.
 
-**Time stepping:** classical explicit **RK4**, `dt = 600 s` (RK4's imaginary-axis limit gives about 1500 s at T42, so 600 s is comfortably stable and needs no Robert-Asselin filter). One step is 20 compute dispatches in a single compute pass (one extra dispatch writes the grid output). The RK4 stage combination is fused into the tendency kernel.
+**Time stepping:** classical explicit **RK4**, `dt = 600 s` at T42 (400 s at T63, 300 s at T85; the measured stability limit of the hardest case, the Galewsky jet, is about 1225 / 812 / 587 s, so every resolution keeps a ~2x margin and needs no Robert-Asselin filter). One step is 20 compute dispatches in a single compute pass (one extra dispatch writes the grid output). The RK4 stage combination is fused into the tendency kernel.
 
 **Dissipation:** a per-step spectral integrating-factor filter (a ∇⁸-type hyperdiffusion), applied to ζ, δ and Φ′ once after each full RK4 step (operator split, not inside the stages):
 
@@ -82,7 +82,7 @@ The sphere solves the **nonlinear single-layer shallow water equations** in **vo
 c_lm  *=  exp( −dt · K · ( l(l+1) / (T(T+1)) )^p ),     K = 1/(3 h),  p = 4
 ```
 
-With dt = 600 s the per-step factor is 0.946 at l = T and `1 − 8.4e-14` at l = 1; l = 0 is untouched. K was chosen a priori as roughly the advective time across one T42 grid interval, not tuned. The ν₄ slider is hidden on the sphere (the filter is not user-adjustable).
+With dt = 600 s the per-step factor is 0.946 at l = T and `1 − 8.4e-14` at l = 1; l = 0 is untouched. K was chosen a priori as roughly the advective time across one T42 grid interval, not tuned. K is a rate per unit time at the truncation wavenumber, so the highest resolved wavenumber e-folds in 3 h at every resolution and every dt (per-step factors 0.946 / 0.964 / 0.973 at T42 / T63 / T85); a fixed physical scale is damped much less at higher T. The ν₄ slider is hidden on the sphere (the filter is not user-adjustable).
 
 **Accuracy (Williamson et al. 1992 test cases)**, measured by `node tests/swe-sphere.test.mjs` (float64 CPU reference, T42, dt = 600 s; re-run for this README, all checks pass, about 50 s):
 
@@ -181,11 +181,30 @@ Each step uses 8 compute passes (k1 → stage → k2 → stage → k3 → stage 
 
 | Property | Value |
 |---|---|
-| Truncation / grid | T42, 64 Gaussian latitudes × 128 longitudes (8192 cells; the flat grid has 65536) |
-| Time step | dt = 600 s of model time (shown as days in the status line) |
+| Truncation / grid | T42, 64 Gaussian latitudes × 128 longitudes (8192 cells; the flat grid has 65536) by default; T63 / T85 selectable (table below) |
+| Time step | dt = 600 s of model time at T42 (shown as days in the status line) |
 | Scheme | `spectral-swe`: RK4 + per-step spectral filter (the only sphere scheme; the scheme menu is hidden) |
-| State layout | one buffer, 6 blocks of 8192 f32: `[h \| u \| v \| ζ \| h_s \| f]`, row-major `[j·128 + i]`, j = 0 is the southernmost Gaussian row, longitude = 2π·i/128 |
-| Cost (Apple GPU) | about 0.14-0.15 ms per step (see `docs/SPEC-T7-sphere-swe.md`); phone speed is unmeasured |
+| State layout | one buffer, 6 blocks of nlat·nlon f32: `[h \| u \| v \| ζ \| h_s \| f]`, row-major `[j·nlon + i]`, j = 0 is the southernmost Gaussian row, longitude = 2π·i/nlon |
+| Cost (Apple GPU) | about 0.13 ms per step at T42 (table below); phone speed is unmeasured |
+
+### Sphere resolution
+
+The `resolution` select (sphere only) switches the spectral truncation at run time. It restarts the run at t = 0 on the new grid but keeps everything else: test case, per-case depths, Ω, σ, display mode and gain, view, camera, smooth, terrain overlay, moisture switch and rates, λ, and the forcing settings (Φ_eq′ is rebuilt at the new T). Flat → sphere comes back at the last chosen resolution; the page starts at T42.
+
+| Resolution | Grid (nlat × nlon) | dt | Measured largest stable dt (hardest case) | GPU ms/step, dry / moisture / forcing / moisture + forcing (Apple M-series, Chrome) | Model days per wall second at full load (dry) |
+|---|---|---|---|---|---|
+| T42 (default) | 64 × 128 | 600 s | 1225 s (Galewsky); 1350 s 10 km bump; 1500 s WS5 | 0.13 / 0.15 / 0.12 / 0.15 | ~50 |
+| T63 | 96 × 256 | 400 s | 812 s (Galewsky); > 875 s bump; 1000 s WS5 | 0.23 / 0.31 / 0.23 / 0.32 | ~20 |
+| T85 | 128 × 256 | 300 s | 587 s (Galewsky); > 600 s bump; 800 s WS5 | 0.35 / 0.46 / 0.37 / 0.50 | ~10 |
+
+- `nlon` must be a power of two ≥ 3T+1 (the FFT), so T63 uses 256 longitudes (3·63+1 = 190); `nlat` is even and ≥ (3T+1)/2.
+- dt follows the measured RK4 limits (WS5, Galewsky and its two-jet variant, Rossby-Haurwitz 4, Kelvin, a 10 km-deep bump and a forced solstice run with 52 m/s jets; details in `docs/SPEC-T7-sphere-swe.md`, "T18 results"), not a guess: the limit scales like 1/T and each dt keeps about 2x margin.
+- Speed slider: on the sphere it counts T42 steps, i.e. each unit is 600 s of model time per frame at every resolution; T63 / T85 run 1.5x / 2x as many (shorter) steps per frame, and the label shows how many. Model time per real second therefore stays the same as long as the GPU keeps up; at speed 30 on T85 that is 60 steps (about 21-30 ms of GPU time) per frame.
+- The status line shows the GPU time per step (timestamp queries; `≤` and a wall-clock upper bound where timestamps are unavailable).
+- The per-step cost grows less than the T³ operation count at these sizes (2.7x from T42 to T85 here, because T42 does not fill this GPU); per model day T85 costs about 5.5x T42.
+- Convergence (vs a T170 reference, 15 days of WS5): normalized l2 of h 1.6e-4 / 5.0e-5 / 2.6e-5 at T42 / T63 / T85; the Galewsky roll-up at day 6 is much sharper at T85 (vorticity l2 error 0.66 → 0.15).
+- GPU memory: the largest single buffer is the Legendre table, 0.46 / 1.5 / 3.7 MiB (T42 / T63 / T85), about 2 / 6 / 9 MiB per geometry in total, far below the WebGPU default limits (128 MiB per binding, 256 MiB per buffer) that phones expose; workgroup counts and sizes are within the defaults too. An option the device cannot run would be shown disabled ("unavailable") with the reason as tooltip.
+- Phones (extrapolated, **not measured**): assuming a phone GPU is 5-10x slower than this one, T85 would take about 2-4 ms per step, i.e. 16-30 ms of GPU time per frame at speed 4 (8 steps): usable but not smooth at 60 fps. T42 stays the default for that reason.
 
 Block meaning: 0 = free-surface height h (m), 1 = u (m/s), 2 = v (m/s), 3 = relative vorticity ζ (1/s, diagnostic written by the scheme for the renderer), 4 = topography h_s (m), 5 = Coriolis parameter f on the full grid (1/s; a grid field because Williamson case 2 with a tilted axis needs a rotated f). Blocks 0-2 and 4-5 are the IC the geometry uploads; the scheme analyses it on reset and thereafter rewrites blocks 0-3 every step.
 
@@ -200,9 +219,10 @@ Controls are hidden, not greyed out, when a geometry does not use them. The tabl
 | Control | Range / options | Default | Notes |
 |---|---|---|---|
 | pause / play | | playing | While paused, changing a control still redraws one frame |
-| speed | 1–30 steps/frame | 2 | Simulation steps per rendered frame (sphere: 600 s each; flat: 0.4 each) |
+| speed | 1–30 steps/frame | 2 | Simulation steps per rendered frame (flat: 0.4 each; sphere: T42 steps of 600 s, i.e. speed × 600 s of model time per frame at every resolution: T63 / T85 run 1.5x / 2x as many steps, shown next to the slider) |
 | reset | | | Reloads the IC; σ, depth and test case changes also reset |
 | geometry | flat / sphere | sphere | Switching resets the state and keeps the shared sliders, except that gain takes the new geometry's default and λ is reset to 0 |
+| resolution | T42 (64×128) / T63 (96×256) / T85 (128×256) | T42 | Sphere only. Restarts at t = 0 on the new grid and keeps every other setting (see "Sphere resolution") |
 | test case | the 8 sphere cases above | height bump | Sphere only. Changing it resets and applies the case's default gain |
 | preset | per-geometry list (see below) | first entry (`default`) | Applies sliders, scheme, layers, display, view and camera, then resets; the description line shows what to look for |
 | scheme | Lax-Friedrichs / RK4 | Lax-Friedrichs | Flat only. State is preserved when switching |
@@ -433,7 +453,7 @@ src/
   geometries/
     index.js           Registry: { flat, sphere }
     flat.js            Flat torus geometry + flat presets
-    sphere.js          Sphere geometry (T42 constants, test cases, presets, views, sliders)
+    sphere.js          Sphere geometry (resolution table, test cases, presets, views, sliders)
     sphere-ic.js       Sphere initial conditions (Williamson 2/5, bump, R-H, Kelvin, Galewsky)
     moisture.js        What the moisture switch hides (controls, display modes)
   schemes/
@@ -534,10 +554,10 @@ Run from the repo root. Timings are from the machine used for this README.
 | `node tests/legendre.test.mjs` | Gauss-Legendre nodes, P_l^m tables, round trips, Laplacian eigenvalues | < 1 s |
 | `node tests/sht.test.mjs` | Spherical harmonic transform on analytic fields | < 1 s |
 | `node tests/camera.test.mjs` | Globe camera maths | < 1 s |
-| `node tests/sphere-ic.test.mjs` | Sphere ICs vs the CPU solver's | < 1 s |
+| `node tests/sphere-ic.test.mjs` | Sphere ICs vs the CPU solver's; every case at T63 / T85 consistent with T42 | ~2 s |
 | `node tests/latent.test.mjs` | Latent-heating source maths | ~2 s |
-| `node tests/forcing.test.mjs [--long]` | Insolation, equilibrium spectrum, relaxation / drag e-folding, mass, stability; `--long` adds the 100-day spin-ups (gradient-wind balance, jet speeds) | ~35 s (`--long` ~4 min more) |
-| `node tests/swe-sphere.test.mjs` | Spherical SWE CPU solver: gravity-wave dispersion, Williamson 2 and 5 (numbers above) | ~50 s |
+| `node tests/forcing.test.mjs [--long]` | Insolation, equilibrium spectrum (also at T63 / T85), relaxation / drag e-folding, mass, stability; `--long` adds the 100-day spin-ups (gradient-wind balance, jet speeds) | ~35 s (`--long` ~4 min more) |
+| `node tests/swe-sphere.test.mjs` | Spherical SWE CPU solver: gravity-wave dispersion, Williamson 2 and 5 (numbers above); T63 / T85 smoke (WS2, WS5 mass) and 1-day WS5 convergence | ~85 s |
 | `node tests/sphere-demos.test.mjs [--quick]` | Balanced ICs, R-H drift, Kelvin speed, Galewsky growth, adjustment (preset numbers) | ~60 s (`--quick` skips the multi-day runs) |
 | `node tests/tracer.test.mjs` | Semi-Lagrangian advection (Williamson 1, flat translation), q_sat, moisture budget, mass fixer | ~150 s |
 
@@ -569,15 +589,15 @@ These pages exercise the real WebGPU code and are served by the dev server. Open
 | `fft-gpu.html` | GPU FFT vs CPU, n = 64-512 | |
 | `legendre-gpu.html` | GPU Legendre transform vs CPU | |
 | `sht-gpu.html` | GPU spherical harmonic transform vs CPU | |
-| `swe-sphere-gpu.html` | GPU spherical SWE vs the CPU solver, stage by stage; WS2 and WS5 | `?quick=1` skips the long runs; the full run is longer |
-| `tracer-gpu.html` | GPU tracer vs float64 reference; Williamson 1 | several minutes |
+| `swe-sphere-gpu.html` | GPU spherical SWE vs the CPU solver, stage by stage; WS2 and WS5; T63 / T85: IC analysis, one step and 1 day of WS5 vs CPU, WS2, mass | `?quick=1` skips the long runs; the full run is longer |
+| `tracer-gpu.html` | GPU tracer vs float64 reference; Williamson 1 (also at T63 / T85, with the mass fixer) | several minutes |
 | `latent-gpu.html` | Latent-heating feedback, flat and sphere | |
 | `globe-gpu.html` | Globe vs map pixel equivalence, seam and pole checks | |
 | `geometry-switch.html` | Flat → sphere → flat leaves flat bit-identical; no buffer leaks | also prints frame timings |
-| `forcing-gpu.html` | Radiative relaxation + drag kernel vs the CPU reference; forcing-off bit-exactness; stability; no leaks | |
+| `forcing-gpu.html` | Radiative relaxation + drag kernel vs the CPU reference; forcing-off bit-exactness; stability; no leaks; T63 / T85 forced step and 1 day vs CPU | |
 | `forcing-sim.html` | Sim-level forcing (T13c): defaults, enable/disable returns to the unforced trajectory, settings kept across reset / scheme / geometry round trips, DeltaH bound, moisture coupling, 26 switches without leaks | |
 | `moisture-toggle.html` | Moisture off is bit-identical to moisture on with λ = 0; no tracer pass while off | |
-| `sphere-presets.html` | Every preset (both geometries) applies the expected controls and stays finite | embeds the real page |
+| `sphere-presets.html` | Every preset (both geometries) applies the expected controls and stays finite; resolution switches keep every setting, all presets at T85, 30 resolution / geometry switches without leaks | embeds the real page |
 | `flat-demos.html` | Flat GFD presets against linear theory; `?only=kelvin` etc. runs one | long (15 checks) |
 | `flat-snapshot.html` | The page behind `npm run test:flat` | normally run via the script |
 | `flat-longrun.html` | Long-run grid-scale diagnostic (T14); passes if max abs h₁ stays bounded; query parameters in the file header | long; diagnostic |
@@ -599,6 +619,7 @@ These pages exercise the real WebGPU code and are served by the dev server. Open
 - [x] GFD demo presets and test cases for both geometries (adjustment, Kelvin, Rossby-Haurwitz, Galewsky)
 - [x] Moisture on/off switch (basic SWE mode)
 - [x] Flat LF checkerboard fix (relaxation on the averaged h₁)
+- [x] Run-time sphere resolution (T42 / T63 / T85) with measured dt limits
 
 ### Known limitations / backlog
 
@@ -606,7 +627,7 @@ These pages exercise the real WebGPU code and are served by the dev server. Open
 - **Sustained jets, but no eddies (T13).** With forcing on, a resting sphere spins up broad zonal jets that stay steady. They are stable at the defaults (no weather, no baroclinic or barotropic eddies): getting eddies would need narrower jets (a sharper equilibrium profile, weaker drag) or stirring. The point sun is a frozen day side; the diurnal cycle (moving sun) is planned as T13b. In the single layer the temperature is the height field, with no vertical structure, no albedo and no land/ocean contrast.
 - **Tracer-physics backlog** (from `docs/SPEC-T8-tracers.md`, "Deferred"): better sphere advection accuracy (a longer or decoupled tracer step, a conservative flux-form scheme with polar handling, a less peak-clipping limiter); unify the flat and sphere tracer display mapping; evaporation over land/ocean masks and wind-dependent surface fluxes; humidity-dependent precipitation efficiency, re-evaporation of rain and a heating profile instead of a layer mass source; vertical structure (a two-layer tracer with convergence-driven precipitation); phone profiling of the tracer pass.
 - **The Kelvin wave is faint on the globe at the default gain.** The `Kelvin wave` preset uses a gain of 200 for h (the signal is about 10-13 m on a 500 m layer); raise the gain slider if you build your own variant.
-- **Phone performance is unmeasured.** T42 (8192 cells) was chosen to be lighter than the 256 × 256 flat grid, but there is no phone measurement. Safari and iOS are untested.
+- **Phone performance is unmeasured.** T42 (8192 cells) was chosen to be lighter than the 256 × 256 flat grid, but there is no phone measurement; the T63 / T85 phone numbers above are extrapolations. Safari and iOS are untested.
 - LF is only usable for small `f_eff·dt` (see Numerics); an exact-rotation Coriolis would fix it but changes the bit-exact flat output (explored in `tests/flat-longrun.js`, not applied).
 - Interactive forcing, topography editing, and primitive equations remain ideas, not plans.
 

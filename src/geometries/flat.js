@@ -93,7 +93,7 @@ export function createFlatGeometry(device) {
   const geometry = {
     id: 'flat',
     label: 'flat (torus)',
-    hiddenControls: ['omega-slider', ...ALL_FORCING_CONTROLS], // sphere-only rotation-rate slider and radiative forcing (T13c)
+    hiddenControls: ['omega-slider', 'resolution-select', ...ALL_FORCING_CONTROLS], // sphere-only rotation-rate slider, resolution (T18) and radiative forcing (T13c)
     moistureControls: MOISTURE_CONTROLS, // additionally hidden while the moisture switch is off (sim.hiddenControls)
     moistureModes: MOISTURE_MODES,       // display modes unavailable while it is off
     nx: NX,

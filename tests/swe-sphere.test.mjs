@@ -214,6 +214,40 @@ for (const filter of [FILTER, null]) {
   }
 }
 
+// ======================================================================= 4. T63 / T85 (T18)
+// The other resolutions of src/geometries/sphere.js at their dt: WS2 (alpha = pi/4) stays steady, WS5 conserves mass,
+// and 1 model day of WS5 converges: T63 is closer to T85 than T42 is (all compared on the T42 grid after spectral
+// truncation of Phi' + Phi_s). Full 15-day convergence numbers vs a T170 GPU reference: docs/SPEC-T7-sphere-swe.md 'T18 results'.
+console.log('\n== 4. T63 (96x256, dt 400 s) / T85 (128x256, dt 300 s): smoke + 1-day convergence ==');
+{
+  const RES = [[42, 64, 128, 600], [63, 96, 256, 400], [85, 128, 256, 300]];
+  const { specOffset } = await import('../src/spectral/legendre-cpu.js');
+  const trunc = (spec, Ts, Td) => { const o = new Float64Array((Td + 1) * (Td + 2)); for (let m = 0; m <= Td; m++) for (let l = m; l <= Td; l++) { const i = specOffset(Ts, m) + l - m, j = specOffset(Td, m) + l - m; o[2 * j] = spec[2 * i]; o[2 * j + 1] = spec[2 * i + 1]; } return o; };
+  const S42 = createSHTCPU({ T: 42, nlat: 64, nlon: 128, a: EARTH.a });
+  const day1 = {};
+  for (const [Tr, nla, nlo, dt] of RES) {
+    const t0 = performance.now(), sw = createSWESphereCPU({ T: Tr, nlat: nla, nlon: nlo, filter: FILTER });
+    const steps = Math.round(DAY / dt);
+    if (Tr !== 42) {
+      const ic2 = sw.makeIC('ws2', { alpha: Math.PI / 4 });
+      const e = sw.errorNorms(sw.heightGrid(sw.run(ic2.state, dt, steps)), ic2.hExact);
+      check(`T${Tr} WS2 alpha=pi/4, 1 day: normalized l2(h)`, e.l2, 1e-9);
+    }
+    const ic = sw.makeIC('ws5'), d0 = sw.diagnostics(ic.state);
+    const s1 = sw.run(ic.state, dt, steps), d1 = sw.diagnostics(s1);
+    if (Tr !== 42) check(`T${Tr} WS5, 1 day: relative mass drift (grid quadrature)`, Math.abs(d1.massGrid - d0.massGrid) / d0.massGrid, 1e-13);
+    // free-surface geopotential minus its mean, on the T42 grid
+    day1[Tr] = { X: trunc(Float64Array.from(s1.phi, (x, i) => x + sw.phisSpec[i]), Tr, 42), PhiBar: sw.PhiBar };
+    console.log(`      T${Tr}: ${steps} steps in ${((performance.now() - t0) / 1000).toFixed(1)} s, h in [${d1.hmin.toFixed(3)}, ${d1.hmax.toFixed(3)}] m`);
+  }
+  const hOn42 = (r) => Float64Array.from(S42.synthesis(r.X), (x) => (r.PhiBar + x) / EARTH.g);
+  const ref = hOn42(day1[85]);
+  const err = (Tr) => { const h = hOn42(day1[Tr]); let n = 0, d = 0; for (let j = 0; j < 64; j++) for (let i = 0; i < 128; i++) { const k = j * 128 + i; n += S42.legendre.w[j] * (h[k] - ref[k]) ** 2; d += S42.legendre.w[j] * ref[k] ** 2; } return Math.sqrt(n / d); };
+  const e42 = err(42), e63 = err(63);
+  console.log(`      WS5 day 1, normalized l2 of h vs T85 (on the T42 grid): T42 ${e42.toExponential(3)}, T63 ${e63.toExponential(3)}`);
+  check('WS5 day 1 converges: l2(T63 - T85) / l2(T42 - T85) (< 1)', e63 / e42, 0.7);
+}
+
 console.log(`\ntotal ${((performance.now() - t00) / 1000).toFixed(1)} s`);
 console.log(failed ? `${failed} check(s) FAILED` : 'all checks passed');
 process.exit(failed ? 1 : 0);

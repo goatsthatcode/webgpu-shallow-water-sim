@@ -11,7 +11,8 @@
 //   --long 6. equinox spin-up from rest (100 d): zonal-mean u vs gradient-wind balance with the model's own
 //      height gradient; jet speed / latitude; eddy energy (barotropic instability?) and 7. solstice asymmetry
 import { createSWESphereCPU, DAY } from '../src/spectral/swe-sphere-cpu.js';
-import { specIndex } from '../src/spectral/legendre-cpu.js';
+import { specIndex, specOffset } from '../src/spectral/legendre-cpu.js';
+import { createSHTCPU } from '../src/spectral/sht-cpu.js';
 import { dailyMeanInsolation, pointSunInsolation, insolationGrid, equilibriumPhiSpec, buildPhiEqSpec,
   forcingFactors, FORCING_DEFAULTS, QREF, DEG } from '../src/spectral/forcing.js';
 
@@ -71,6 +72,32 @@ for (const [mode, dd] of [['zonal-mean', 0], ['zonal-mean', 23.44], ['point-sun'
   const a = buildPhiEqSpec({ T, nlat, nlon, mode: 'point-sun', declination: 0.1, subsolarLon: 1, DeltaH: 500 });
   const b = equilibriumPhiSpec(S, { mode: 'point-sun', declination: 0.1, subsolarLon: 1, DeltaH: 500 });
   check('buildPhiEqSpec (cached reference SHT) == equilibriumPhiSpec (solver fast SHT) to roundoff', rel(a, b) < 1e-13, `rel ${rel(a, b).toExponential(2)}`);
+}
+
+// ============================================================ 2b. other resolutions (T18)
+console.log('\n== 2b. Phi_eq\' at T63 (96x256) and T85 (128x256): cache keyed by resolution, normalisation, consistency with T42 ==');
+{
+  const lowOrder = (spec, Tsrc, L = 10) => { const o = []; for (let m = 0; m <= L; m++) for (let l = m; l <= L; l++) { const i = specOffset(Tsrc, m) + l - m; o.push(spec[2 * i], spec[2 * i + 1]); } return o; };
+  for (const [mode, dd] of [['zonal-mean', 0], ['zonal-mean', 23.44], ['point-sun', 0]]) {
+    const DH = 3000, opts = { mode, declination: dd * DEG, subsolarLon: Math.PI, DeltaH: DH };
+    const ref = buildPhiEqSpec({ T, nlat, nlon, ...opts });
+    for (const [Tr, nla, nlo] of [[63, 96, 256], [85, 128, 256]]) {
+      const eq = buildPhiEqSpec({ T: Tr, nlat: nla, nlon: nlo, ...opts });
+      const Sr = createSHTCPU({ T: Tr, nlat: nla, nlon: nlo, a: sw.a });
+      let imm0 = 0; for (let l = 0; l <= Tr; l++) imm0 = Math.max(imm0, Math.abs(eq[2 * l + 1]));
+      const hg = Sr.synthesis(eq).map((x) => x / sw.g);
+      let hmin = Infinity, hmax = -Infinity; for (const x of hg) { hmin = Math.min(hmin, x); hmax = Math.max(hmax, x); }
+      const lo = rel(lowOrder(eq, Tr), lowOrder(ref, T));
+      // equinox zonal mean: truncated h_eq' contrast == the contrast of DeltaH Q/Qref sampled on the same grid (equator - pole = DeltaH,
+      // minus what the outermost Gaussian rows miss of the pole)
+      const Qg = insolationGrid(Sr, { mode, declination: dd * DEG, subsolarLon: Math.PI });
+      const qc = DH * (Math.max(...Qg) - Math.min(...Qg)) / QREF[mode];
+      const contrastOk = mode === 'zonal-mean' && dd === 0 ? Math.abs((hmax - hmin) / qc - 1) < 0.01 && Math.abs(qc / DH - 1) < 0.03 : true;
+      check(`T${Tr} ${mode} delta ${dd}: length (T+1)(T+2), (0,0) = 0, Im(m=0) = 0, l <= 10 coefficients == T42 (rel < 2e-3)${mode === 'zonal-mean' && dd === 0 ? ', contrast == sampled DeltaH Q/Qref contrast (1%)' : ''}`,
+        eq.length === (Tr + 1) * (Tr + 2) && eq[0] === 0 && eq[1] === 0 && imm0 === 0 && lo < 2e-3 && contrastOk,
+        `h_eq' ${hmin.toFixed(1)}..${hmax.toFixed(1)} m (contrast ${((hmax - hmin) / DH).toFixed(4)} DeltaH; sampled Q: ${(qc / DH).toFixed(4)}), low-order rel diff vs T42 ${lo.toExponential(2)}`);
+    }
+  }
 }
 
 // ============================================================ 3. applyForcing alone

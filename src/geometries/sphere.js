@@ -12,12 +12,54 @@ import { FORCING_DEFAULTS } from '../spectral/forcing.js';
 import { FORCING_CONTROLS } from './forcing-controls.js';
 import { gaussLegendre } from '../spectral/legendre-cpu.js';
 
-// Resolution: change T / NLAT / NLON together (T85 = 85, 128, 256). Requirements:
-// NLON power of two >= 3T+1, NLAT even >= (3T+1)/2.
-const T    = 42;
-const NLAT = 64;
-const NLON = 128;
-const DT   = 600; // model seconds per step (RK4 stable to ~1500 s at T42; see docs/SPEC-T7)
+// Spectral resolutions (T18), selectable at run time (sim.setResolution, UI 'resolution' select). Requirements
+// (validateSHT / createFFT): NLON a power of two >= 3T+1 (64..512), NLAT even >= (3T+1)/2. T63: 3T+1 = 190, so
+// NLON = 256 and NLAT = 96; T85: 256 x 128. dt (model s per step) from measured RK4 stability limits (largest
+// stable dt over WS5, Galewsky (+ two-jet variant), RH4, Kelvin, a 10 km-deep bump and a forced solstice run with
+// 52 m/s jets; docs/SPEC-T7-sphere-swe.md 'T18 results'): Galewsky binds at 1225 / 812 / 587 s, so 600 / 400 / 300 s
+// keep a ~2x margin at every T (dt ~ 1/T). The hyperdiffusion filter (spectral-swe.js) is defined per unit TIME at
+// the truncation wavenumber (e-folding 3 h at l = T for every T and dt), so it needs no per-resolution scaling.
+// T42 is the default and its path is unchanged (bit-identical to the single-resolution build).
+export const RESOLUTIONS = [
+  { id: 'T42', T: 42, nlat: 64,  nlon: 128, dt: 600, label: 'T42 (64×128)' },
+  { id: 'T63', T: 63, nlat: 96,  nlon: 256, dt: 400, label: 'T63 (96×256)' },
+  { id: 'T85', T: 85, nlat: 128, nlon: 256, dt: 300, label: 'T85 (128×256)' },
+];
+export const DEFAULT_RESOLUTION = 'T42';
+// Speed slider meaning on the sphere: 'T42 steps per frame', i.e. speed x 600 s of model time per frame at every
+// resolution (main.js runs speed x speedScale steps per frame, speedScale = SPEED_REF_DT / dt, carrying fractions).
+export const SPEED_REF_DT = 600;
+
+// GPU memory needs of one resolution (bytes), from the buffer formulas of spectral-swe.js, tracer-state.js and
+// swe-state.js: the largest single buffer (it must fit maxStorageBufferBindingSize and maxBufferSize) and the total
+// of the per-geometry buffers. Also the largest workgroup count per dimension (FFT: 5 nlat rows).
+export function sphereResourceNeeds({ T, nlat, nlon }) {
+  const ntri = (T + 1) * (T + 2) / 2, SF = 2 * ntri, NG = nlat * nlon, FSPEC = nlat * (nlon / 2 + 1) * 2;
+  const SLOT = Math.ceil(3 * SF / 64) * 64;
+  const floats = {
+    'legendre table (P, H)': 2 * ntri * nlat, 'consts': 4 * (nlat + ntri), 'work': 3 * SLOT + 4 * 7 * SF,
+    'state x2 (6 NG)': 2 * 6 * NG, 'gridG (4 NG)': 4 * NG, 'gridP (5 NG)': 5 * NG, 'specIn (4 FSPEC)': 4 * FSPEC,
+    'specOut (5 FSPEC)': 5 * FSPEC, 'phisGrid, fgrid': 2 * NG, 'spectral state + case': 5 * SF,
+    'tracer x2, precip, accum': 4 * NG,
+  };
+  const single = { 'legendre table (P, H)': 2 * ntri * nlat, 'state (6 NG)': 6 * NG, 'specOut (5 FSPEC)': 5 * FSPEC,
+    'gridP (5 NG)': 5 * NG, 'work': 3 * SLOT + 4 * 7 * SF };
+  let largest = 0, largestName = '';
+  for (const [k, v] of Object.entries(single)) if (4 * v > largest) { largest = 4 * v; largestName = k; }
+  const total = 4 * Object.values(floats).reduce((x, y) => x + y, 0);
+  return { largestBuffer: largest, largestName, totalBytes: total, maxWorkgroups: Math.max(5 * nlat, T + 1, Math.ceil(NG / 256)),
+    workgroupSize: Math.min(256, Math.max(64, nlon / 2)) };
+}
+// Whether `limits` (GPUSupportedLimits, or the WebGPU defaults) can run a resolution; reason text if not.
+export function resolutionFits(res, limits) {
+  if (!limits) return { ok: true };
+  const n = sphereResourceNeeds(res);
+  const maxBuf = Math.min(limits.maxStorageBufferBindingSize ?? Infinity, limits.maxBufferSize ?? Infinity);
+  if (n.largestBuffer > maxBuf) return { ok: false, reason: `needs a ${(n.largestBuffer / 2 ** 20).toFixed(1)} MiB buffer (limit ${(maxBuf / 2 ** 20).toFixed(0)} MiB)` };
+  if (n.maxWorkgroups > (limits.maxComputeWorkgroupsPerDimension ?? Infinity)) return { ok: false, reason: `needs ${n.maxWorkgroups} workgroups per dimension` };
+  if (n.workgroupSize > (limits.maxComputeInvocationsPerWorkgroup ?? Infinity) || n.workgroupSize > (limits.maxComputeWorkgroupSizeX ?? Infinity)) return { ok: false, reason: `needs workgroup size ${n.workgroupSize}` };
+  return { ok: true };
+}
 
 const DAY = 86400;
 // Tracer source rates (k_evap, k_prec sliders) are per model hour on the sphere: k_prec*dt stays
@@ -144,7 +186,18 @@ const PRESETS = [
 //   rows are only near-uniform), cos(phi_j), 2 Omega sin(phi_j)).
 // Informational only: spectral-swe ignores it (f comes from block 5, since the rotated f of
 // Williamson 2 with alpha != 0 is not a per-row quantity).
-export function createSphereGeometry(device) {
+//
+// Resolution (T18): createSphereGeometry(device, { resolution = 'T42', carry }) builds one resolution of RESOLUTIONS
+// (nx, ny, dt, scheme T follow it). geometry.resolutions = RESOLUTIONS entries + { available, reason } for this
+// device's limits; geometry.resolution = the current id; geometry.speedScale = SPEED_REF_DT / dt.
+// carryState() -> { testCase, depths, omegaScale }: the geometry-internal choices a resolution change keeps
+// (sim.setResolution passes it back as `carry` to the new geometry).
+export function createSphereGeometry(device, { resolution = DEFAULT_RESOLUTION, carry } = {}) {
+  const res = RESOLUTIONS.find(r => r.id === resolution);
+  if (!res) throw new Error(`unknown sphere resolution '${resolution}'`);
+  const fits = resolutionFits(res, device.limits);
+  if (!fits.ok) throw new Error(`sphere resolution ${res.id} does not fit this device: ${fits.reason}`);
+  const { T, nlat: NLAT, nlon: NLON, dt: DT } = res;
   const { a, Omega } = SPHERE_EARTH;
   const { mu } = gaussLegendre(NLAT);
   const tracerGrid = sphereGrid(NLAT, NLON);
@@ -159,10 +212,10 @@ export function createSphereGeometry(device) {
   });
   device.queue.writeBuffer(metricBuf, 0, metric);
 
-  let testCase = 'bump';
+  let testCase = carry?.testCase ?? 'bump';
   let meanDepth = 0; // set by each IC upload
-  const depths = { ...CASE_DEPTH }; // resting depth (m) of the cases with a depth slider (bump, kelvin); on reset
-  let omegaScale = 1;   // rotation rate in units of Earth's; rewrites the f grid live
+  const depths = { ...CASE_DEPTH, ...(carry?.depths ?? {}) }; // resting depth (m) of the cases with a depth slider (bump, kelvin); on reset
+  let omegaScale = carry?.omegaScale ?? 1;   // rotation rate in units of Earth's; rewrites the f grid live
   let state = null;
 
   const geometry = {
@@ -170,6 +223,10 @@ export function createSphereGeometry(device) {
     label: 'sphere (spectral)',
     nx: NLON, ny: NLAT, wrapY: false,
     dt: DT,
+    resolution: res.id,
+    resolutions: RESOLUTIONS.map(r => { const f = resolutionFits(r, device.limits); return { ...r, available: f.ok, reason: f.reason }; }),
+    speedScale: SPEED_REF_DT / DT, // speed slider = T42 steps per frame (main.js)
+    carryState() { return { testCase, depths: { ...depths }, omegaScale }; },
     aspect: 2,
     supportsTracer: true,
     tracer: { coupling: true, wgsl: tracerSphereWGSL, rateScale: 1 / TRACER_RATE_UNIT, radius: a, table: tracerGrid.rowTable, rowInfo: rowInfoF32(sphereRows(tracerGrid)) }, // Tproxy cos(2 phi), Gaussian weights

@@ -104,5 +104,23 @@ for (const id of ['rh4', 'kelvin', 'galewsky', 'galewsky-sym']) {
   const b = makeSphereIC('bump', { nlat, nlon, depth: 500 }), b2 = makeSphereIC('bump', { nlat, nlon, bumpDepth: 500 });
   check('bump: depth option = legacy bumpDepth', maxd(b.data, b2.data), 0);
 }
+// T18: every case at the T63 (96x256) and T85 (128x256) grids: finite, the same area-mean depth as T42 (the ICs are
+// defined in physical units, only the quadrature changes), h range within 1% and max |u| within 3% of T42 (analytic
+// fields sampled at other points: e.g. the 80 m/s Galewsky jet peak is hit more closely by the finer rows).
+for (const [T, la, lo] of [[63, 96, 256], [85, 128, 256]]) {
+  let eMean = 0, eRange = 0, eU = 0, fin = true;
+  const st = (ic, m) => { let um = 0, hmin = Infinity, hmax = -Infinity; for (let k = 0; k < m; k++) { const h = ic.data[k], u = Math.hypot(ic.data[m + k], ic.data[2 * m + k]); if (!Number.isFinite(h + u)) fin = false; um = Math.max(um, u); hmin = Math.min(hmin, h); hmax = Math.max(hmax, h); } return { um, range: hmax - hmin }; };
+  for (const { id } of TEST_CASES) {
+    const a = makeSphereIC(id, { nlat, nlon }), b = makeSphereIC(id, { nlat: la, nlon: lo, T });
+    const A = st(a, ng), B = st(b, la * lo);
+    eMean = Math.max(eMean, Math.abs(b.meanDepth / a.meanDepth - 1));
+    if (A.range > 1) eRange = Math.max(eRange, Math.abs(B.range / A.range - 1));
+    if (A.um > 1) eU = Math.max(eU, Math.abs(B.um / A.um - 1));
+  }
+  check(`T${T}: all ${TEST_CASES.length} cases finite, area-mean depth == T42 (rel)`, fin ? eMean : Infinity, 1e-6);
+  check(`T${T}: h range (rel to T42, worst case)`, eRange, 1e-2);
+  check(`T${T}: max |u| (rel to T42, worst case)`, eU, 3e-2);
+}
+
 console.log(failed ? `\nFAILED (${failed})` : '\nALL PASS');
 process.exit(failed ? 1 : 0);

@@ -10,7 +10,11 @@
 //       reduction diagnostics vs the CPU reference, q >= 0;
 //   5. sim.tick chunking independence on the sphere (30x1 vs 1x30 substeps, bit-identical);
 //   6. timing (informational) and no WebGPU validation errors.
+//   7. (T18) the T63 / T85 sphere grids (96x256, 128x256) at their dt (400 / 300 s): one step GPU vs CPU (also dt = 7200 s),
+//      Williamson 1 (alpha = pi/4) without / with the global mass fixer (mass drift, extrema, error vs T42), quiescent
+//      moisture budget with the fixer.
 import { geometries } from '../src/geometries/index.js';
+import { RESOLUTIONS } from '../src/geometries/sphere.js';
 import { createParams } from '../src/params.js';
 import { createTracer } from '../src/tracer-state.js';
 import { createSimulation } from '../src/sim.js';
@@ -47,8 +51,8 @@ async function readback(device, buf, bytes) {
 }
 
 // Standalone tracer on a geometry: state buffer with given u, v (blocks 1, 2), params with dt.
-function makeRig(device, geoId, { dt, sources }) {
-  const geometry = geometries[geoId](device);
+function makeRig(device, geoId, { dt, sources, resolution }) {
+  const geometry = geometries[geoId](device, resolution ? { resolution } : undefined);
   const { nx, ny } = geometry;
   const swe = geometry.createState();
   const params = createParams(device, nx, ny, dt ?? geometry.dt);
@@ -328,6 +332,56 @@ async function main() {
     sim.setGeometry('flat'); sim.setMode(6);
     log(`INFO flat frame with tracer (2 steps + render, submit->done): ${(await frameTime(sim, 100, 2)).toFixed(2)} ms; 30 steps: ${(await frameTime(sim, 50, 30)).toFixed(2)} ms`);
     target.destroy();
+  }
+
+  // 7. (T18) other sphere resolutions
+  for (const R of RESOLUTIONS.filter((r) => r.id !== 'T42')) {
+    const GR = sphereGrid(R.nlat, R.nlon), n = R.nlat * R.nlon;
+    log(`-- 7. ${R.id} (${R.nlat}x${R.nlon}, dt ${R.dt} s) --`);
+    for (const dt of [R.dt, 7200]) {
+      const S = makeRig(device, 'sphere', { dt, resolution: R.id, sources: { k_evap: 0.01, k_prec: 2, q_sat: 0.5 } });
+      const w = williamson1(GR, Math.PI / 2), pu = smoothField(S.nx, S.ny, 5), pv = smoothField(S.nx, S.ny, 9);
+      const u = Float32Array.from(w.u, (x, k) => 2 * x + 10 * pu[k]), v = Float32Array.from(w.v, (x, k) => 2 * x + 10 * pv[k]);
+      const q = Float32Array.from(smoothField(S.nx, S.ny, 77, 10), (x, k) => Math.max(0, 0.3 + 0.2 * x + 0.3 * Math.max(0, GR.phi[Math.floor(k / S.nx)] - 1.2)));
+      S.setVel(u, v); S.setQ(q); S.run(1);
+      const g = await S.q();
+      const c = sphereStep(GR, Float64Array.from(q), Float64Array.from(u), Float64Array.from(v), { dt, a: EARTH_A, fixer: true, sources: { k_evap: 0.01, k_prec: 2, q_sat: 0.5, rateScale: 1 / 3600 } });
+      const st = diffStats(g, c, 1);
+      check(`${R.id} sphere one step GPU vs CPU, dt = ${dt} s`, S.nx === R.nlon && S.ny === R.nlat && (st.mx < 1e-4 || (st.p999 < 1e-6 && st.big < 20)), `max ${st.mx.toExponential(2)}, p99.9 ${st.p999.toExponential(2)}, cells > 1e-4: ${st.big}`);
+      S.destroy();
+    }
+    for (const fixer of [false, true]) {
+      const S = makeRig(device, 'sphere', { dt: R.dt, resolution: R.id, sources: { k_evap: 0, k_prec: 0, q_sat: 1, fixer } });
+      const c = williamson1(GR, Math.PI / 4), steps = Math.round(W1.days * 86400 / R.dt);
+      S.setVel(c.u, c.v); S.setQ(c.q); S.run(steps);
+      const r = sphereNorms(GR, Float64Array.from(await S.q()), Float64Array.from(Float32Array.from(c.q)));
+      log(`INFO ${R.id} W1 alpha=0.25pi GPU f32, ${steps} steps, fixer ${fixer ? 'on' : 'off'}: ${fmtNorms(r)}  (T42: l2 ${(fixer ? 2.856e-1 : W1_CPU[0.25].l2).toFixed(3)}, mass ${fixer ? '< 1e-3' : W1_CPU[0.25].mass.toExponential(2)})`);
+      check(`${R.id} W1 alpha=0.25pi fixer ${fixer ? 'on' : 'off'}: no new extrema, l2 below the T42 value${fixer ? ', |mass drift| < 1e-4 (f32 sums)' : ''}`,
+        r.min >= 0 && r.max <= 1000 && r.l2 < (fixer ? 2.856e-1 : W1_CPU[0.25].l2) && (!fixer || Math.abs(r.mass) < 1e-4), `mass drift ${r.mass.toExponential(2)}`);
+      S.destroy();
+    }
+    { // quiescent budget with sources + fixer (GPU f32 vs CPU f64), 20 steps
+      const src = { k_evap: 0.2, k_prec: 1, q_sat: 1 };
+      const S = makeRig(device, 'sphere', { dt: R.dt, resolution: R.id, sources: { ...src, fixer: true } });
+      const rows = sphereRows(GR), zero = new Float32Array(n);
+      const q0 = Float32Array.from({ length: n }, (_, k) => 2.5 * Math.abs(Math.sin(k * 0.7311)) ** 2);
+      S.setVel(zero, zero); S.setQ(q0);
+      let qc = Float64Array.from(q0), maxDq = 0, maxBudget = 0, minQ = Infinity;
+      const wsum = (f) => { let t = 0; for (let k = 0; k < n; k++) t += rows.w[Math.floor(k / R.nlon)] * f[k]; return t; };
+      let prevTot = wsum(q0);
+      for (let step = 0; step < 20; step++) {
+        S.run(1);
+        const diag = {};
+        qc = sphereStep(GR, qc, new Float64Array(n), new Float64Array(n), { dt: R.dt, a: EARTH_A, sources: { ...src, rateScale: 1 / 3600 }, fixer: true, diag });
+        const g = await S.q(), p = await readback(device, S.tracer.precip, n * 4);
+        let E = 0, P = 0;
+        for (let k = 0; k < n; k++) { const ww = rows.w[Math.floor(k / R.nlon)]; E += ww * diag.evap[k]; P += ww * p[k] * R.dt / 3600; maxDq = Math.max(maxDq, Math.abs(g[k] - qc[k])); minQ = Math.min(minQ, g[k]); }
+        const tot = wsum(g); maxBudget = Math.max(maxBudget, Math.abs((tot - prevTot) - (E - P)) / tot); prevTot = tot;
+      }
+      check(`${R.id} quiescent 20 steps: q matches CPU f64 (< 1e-5), q >= 0, budget sum(E dt) - sum(P dt) == d sum(q) (rel 2e-5)`, maxDq < 1e-5 && minQ >= 0 && maxBudget < 2e-5,
+        `max |dq| ${maxDq.toExponential(2)}, budget ${maxBudget.toExponential(2)}`);
+      S.destroy();
+    }
   }
 
   check('no WebGPU validation errors', errors.length === 0, errors.slice(0, 3).join(' | '));

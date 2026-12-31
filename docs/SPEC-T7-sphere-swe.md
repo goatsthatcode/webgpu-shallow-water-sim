@@ -108,7 +108,111 @@ Files: `src/geometries/sphere.js`, `src/shaders/render-sphere.wgsl`, registry en
 
 ## Decisions (from user review)
 
-1. Resolution: T42 (64x128 grid, 8192 cells) default, chosen to be lighter than the current flat 256x256 (65536 cells) so it runs well on phones. T is a single constant per geometry; T21 (32x64) is the fallback if profiling on a phone demands it, and T85 (128x256) is a possible desktop option later. A UI resolution selector is NOT in scope.
+1. Resolution: T42 (64x128 grid, 8192 cells) default, chosen to be lighter than the current flat 256x256 (65536 cells) so it runs well on phones. T is a single constant per geometry; T21 (32x64) is the fallback if profiling on a phone demands it, and T85 (128x256) is a possible desktop option later. A UI resolution selector is NOT in scope. *[Superseded by T18: T42 / T63 / T85 are selectable at run time, see "T18 results".]*
 2. Equirectangular lat-lon map is enough for now; globe/orthographic projection comes later. Correct handling of the spherical harmonics matters more than the projection.
 3. The sphere uses SI units because the Williamson benchmarks are defined in SI. The flat model stays non-dimensional and unchanged in T7 (changing it would break the bit-exact snapshot and every README recipe). A display-only unit mapping for flat can be considered later.
 4. Models: Opus for T7a and T7b, Sonnet for T7c.
+
+## T18 results: run-time resolution (T42 / T63 / T85)
+
+Implementation: `src/geometries/sphere.js` `RESOLUTIONS` (T42 64x128 dt 600 s, default; T63 96x256 dt 400 s; T85 128x256 dt 300 s),
+`createSphereGeometry(device, { resolution, carry })`, `geometry.resolutions` (with `available` / `reason` from `resolutionFits(res, device.limits)`),
+`geometry.resolution`, `geometry.speedScale = 600 / dt`, `geometry.carryState()`; `sim.setResolution(id)` shares build / teardown with
+`setGeometry` but keeps the user's choices; `main.js` / `index.html` `resolution` select (hidden on flat through `hiddenControls`). The
+scheme, transforms, renderers, tracer and forcing were already written for general (T, nlat, nlon) and needed no change: the IC
+module, `sphereGrid` / row table, display shaders (true Gaussian latitudes from the metric buffer) and `buildPhiEqSpec` (cache key
+`T/nlat/nlon/a`) are all parameterised; ICs are defined in physical units (radii in radians or metres, not grid cells). T63 needs
+nlon = 256 because the FFT is power-of-two only (3T+1 = 190). The T42 path is bit-identical: `npm run test:flat` bit-exact, and the
+hashes / numbers printed by `tracer-gpu`, `moisture-toggle`, `swe-sphere-gpu`, `forcing-gpu`, `latent-gpu`, `globe-gpu`, `geometry-switch`,
+`forcing-sim`, `sphere-presets`, `flat-demos` are identical before and after (only timing lines differ).
+
+**Stability (GPU, production scheme, largest dt that stays finite with max|u| < 400 m/s).** Cases: WS5 15 d, Galewsky and its two-jet
+variant 12 d (through the roll-up), RH4 15 d, Kelvin (500 m) 8 d, a 10 km-deep bump (the H slider maximum: fastest gravity waves) 5 d,
+and a forced solstice spin-up from rest (5000 m, DeltaH 3000 m, tau_rad 10 d, tau_drag 20 d) for 60 d, which reaches 51.7 m/s jets.
+Scan steps 25-150 s near the limits.
+
+| | WS5 | Galewsky | two jets | RH4 | 10 km bump | forced 52 m/s | Kelvin | chosen dt | margin |
+|---|---|---|---|---|---|---|---|---|---|
+| T42 | 1500-1800 | 1250-1300 | 1200-1250 | 1200-1500 | 1350-1400 | 1800-2100 | > 2400 | 600 | 2.0 |
+| T63 | 1000-1200 | 800-825 | 800-825 | 900-1000 | > 875 | > 1200 | > 1200 | 400 | 2.0 |
+| T85 | 800-900 | 575-600 | 575-600 | 600-700 | > 600 | 800-900 | > 900 | 300 | 1.9 |
+
+The Galewsky jets bind at every T (1225 / 812 / 587 s, ratio 2.09 between T42 and T85, close to the expected sqrt(T(T+1)) ratio
+2.01). The bump limit matches the RK4 imaginary-axis bound 2.83 a / (c sqrt(T(T+1))) with c = sqrt(g 10 km) = 313 m/s: 1355 / 907 / 674 s
+predicted, 1350-1400 measured at T42. dt = 600 / 400 / 300 s keeps the T42 margin (~2x) at every resolution; 400 and 300 divide a day
+(216 / 288 steps). Margin covers what the UI can add on top (latent heating, omega up to its slider maximum) as it did at T42.
+
+**Filter.** The filter `exp(-dt K (l(l+1)/(T(T+1)))^p)` is a rate per unit time at the truncation limit, so with K = 1/(3 h) the highest
+resolved wavenumber e-folds in 3 h at every T and every dt (per-step factors 0.9460 / 0.9636 / 0.9726 at T42 / T63 / T85). No code change.
+A fixed physical wavenumber is damped (T_low (T_low+1) / (T (T+1)))^4 times less at higher T (e.g. l = 42 at T85: 0.0037 of its T42
+rate), i.e. the filter stays scale-selective. Alternative tested: scaling K with T (e-folding 3 h x 42/T, the "advective time across one
+grid interval" argument) is worse against the T170 reference at both T63 and T85 (Galewsky day 6 vorticity l2 0.262 vs 0.230 at T63,
+0.183 vs 0.149 at T85; WS5 day 15 0.0195 vs 0.0165 at T85) because it also damps the resolved roll-up; switching the filter off lets
+grid-scale noise build up (Galewsky: 4-7% of the vorticity variance in l > 0.8 T against 0.7-0.9% with the filter). Decision: keep 3 h.
+
+**Convergence** (GPU f32, reference T170 = 256x512 at dt 150 s, compared on each model's own grid after truncating the reference
+spectrum to T; h from Phi' + Phi_s, normalised Williamson l1 / l2 / linf):
+
+| | T42 | T63 | T85 |
+|---|---|---|---|
+| WS2 alpha 0, 5 d, l2(h) vs analytic (f32 floor) | 1.24e-7 | 2.34e-7 | 1.69e-7 |
+| WS2 alpha pi/4, 5 d, l2(h) vs analytic | 2.55e-7 | 2.18e-7 | 3.73e-7 |
+| WS2 alpha pi/4, 1 d, l2(h), CPU f64 (filter on) | 8.8e-10 (5 d) | 7.1e-12 | 6.6e-13 |
+| WS5 day 15: l2(h) vs T170 | 1.64e-4 | 4.97e-5 | 2.57e-5 |
+| WS5 day 15: l2(zeta) vs T170 | 4.90e-2 | 2.59e-2 | 1.65e-2 |
+| WS5 day 15: GPU vs CPU f64 at the same T, l2(h) (max abs dh) | 4.4e-7 (0.010 m) | 3.3e-7 (0.0046 m) | 1.9e-7 (0.0040 m) |
+| WS5 day 15, CPU f64: energy / potential enstrophy drift | -1.25e-6 / -9.9e-5 | -1.34e-7 / -2.6e-5 | -3.1e-8 / -1.2e-5 |
+| WS5 day 1, CPU f64: l2(h) vs T85 (on the T42 grid) | 2.7e-5 | 4.1e-6 | - |
+| Galewsky day 6: l2(h) vs T170 | 4.59e-3 | 7.38e-4 | 2.72e-4 |
+| Galewsky day 6: l2(zeta) vs T170 | 0.664 | 0.230 | 0.149 |
+| Galewsky day 6: enstrophy 0.5 <zeta^2> (T170: 3.52e-10 s^-2) | 2.73e-10 | 3.15e-10 | 3.32e-10 |
+| Galewsky day 6: max abs zeta (T170: 1.56e-4 /s) | 1.08e-4 | 1.23e-4 | 1.34e-4 |
+| RH4 day 1 / 3 / 7: l2(h) vs T170 | 1.7e-6 / 8.5e-5 / 4.8e-3 | 3.1e-7 / 2.7e-5 / 2.3e-3 | 1.8e-7 / 1.0e-5 / 1.2e-3 |
+| Kelvin (500 m) crest speed, days 1-4 (T170: 74.82 m/s) | 74.52 m/s | 74.80 m/s | 74.81 m/s |
+| Williamson 1 (tracer, alpha pi/4, 12 d), l2 without / with fixer; mass drift with fixer | 0.258 / 0.286; 6e-6 | 0.083 / 0.098; 1.3e-5 | 0.055 / 0.066; 9.8e-6 |
+
+WS2 is at the f32 floor at every T on the GPU (the CPU f64 error, which is pure filter, drops by 100x per step in T). WS5 and Galewsky
+converge (WS5 h roughly like T^-2.6). RH4's error grows exponentially in time at every T (Rossby-Haurwitz wave 4 is unstable, Thuburn &
+Li 2000): at day 1 it is at the f32 floor, later the differences are set by when the instability, seeded at round-off level, takes
+over, so the day-7 numbers are not a truncation-error measure. The Kelvin speed is converged; its +6.9% over sqrt(gH) = 70.0 m/s is the
+physics of the case (crest tracking of a finite bump on a rotating sphere), not resolution. Tracer mass with the global fixer is
+conserved to f32 summation level at all T (fixer off: 6.7e-2 / 2.6e-2 / 2.0e-2 drift).
+
+Screenshots (Galewsky day 6, vorticity, gain 2; map and globe): T42 shows three broad, pixelated crests; T63 and T85 show the same
+three crests at the same longitudes, with the westernmost rolled up into a tight curl and thin trailing filaments that T42 cannot
+represent (on the globe at T85 a distinct spiral with a hooked filament; at T42 a smooth S-shaped band). WS5 day 15 (vorticity): T42 and
+T85 show the same wave train; T85 is smoother and the outer terrain contour (50 m) is round where T42's ripples (truncated cone).
+
+**WebGPU limits.** Per-resolution needs from `sphereResourceNeeds` (largest single buffer = the interleaved P/H Legendre table,
+2 ntri nlat floats): T42 0.46 MiB (1.9 MiB of per-geometry buffers in total), T63 1.52 MiB (5.6 MiB), T85 3.65 MiB (9.4 MiB); even T170
+would need only 28.7 MiB. Largest workgroup count per dimension 320 / 480 / 640 (FFT rows 5 nlat), FFT workgroup size 64 / 128 / 128,
+fwd_tend workgroup storage 3.5 KiB, FFT 4 KiB, at most 7 storage buffers per stage. All within the WebGPU defaults that phones expose
+(128 MiB per binding, 256 MiB per buffer, 65535 workgroups, 256 invocations, 16 KiB workgroup storage, 8 storage buffers); this machine's
+device (default limits requested) reports exactly those defaults, its adapter 4 GiB. No extra limits are requested. `resolutionFits`
+disables an option (shown "unavailable" with the reason) if a device ever reports less.
+
+**Performance** (Apple M-series GPU, Chrome for Testing 152 headless, `createSimulation` production path, 600 steps with GPU
+timestamps around the simulation passes, Galewsky case for unforced, rest + equinox forcing for forced; preset speed 4 = 4 / 6 / 8 steps
+per submit):
+
+| ms per step (GPU) | dry | moisture | forcing | moisture + forcing (coupled) |
+|---|---|---|---|---|
+| T42 | 0.13 | 0.15 | 0.12 | 0.16 |
+| T63 | 0.23 | 0.31 | 0.23 | 0.32 |
+| T85 | 0.35 | 0.46 | 0.37 | 0.50 |
+
+Wall clock over the same 600 steps (one queue-idle wait at the end) agrees within 5%, except the very first (cold) T42 run, whose GPU
+figure 0.20 ms includes clock ramp-up (its wall figure, 0.13 ms, is in the table). Per model day: 19 / 50 / 104 ms (dry), i.e. about
+50 / 20 / 10 model days per wall second at full load. The per-step cost grows 2.7x from T42 to T85 against 8x in operation count: T42
+does not fill this GPU (20 dispatches per step, each 3-11 us). Moisture costs 0.02 / 0.08 / 0.11 ms per step. Likely (not profiled per dispatch) the tracer's `cs_reduce`, a
+single-workgroup reduction over all cells that scales with the grid without using more of the GPU; a two-level reduction (like the
+mean(P) pass) would be the cheap optimisation if needed. Forcing adds one dispatch (< 0.02 ms). Phone extrapolation (NOT measured): with a phone GPU 5-10x slower, T85
+dry would be 2-4 ms per step and 16-30 ms of GPU time per frame at speed 4; T42 stays the default.
+
+**Tests added** (all pass): `swe-sphere-gpu.html` section 8 (T63 / T85: IC analysis, one RK4 step, WS5 day 1 vs CPU f64, mass drift,
+WS2 5 d, timing); `sphere-presets.html` resolution section (visibility, every setting kept over 5 switches, all 12 presets at T85 twice
+with leak check, 30 switches among resolutions and flat with no leak); `tracer-gpu.html` section 7 (T63 / T85 one step vs CPU, W1 with and
+without fixer, quiescent budget); `forcing-gpu.html` section 8 (T63 / T85 forced step and 1 day vs CPU, Phi'_00 = 0);
+`forcing.test.mjs` 2b (Phi_eq' at T63 / T85: layout, normalisation, low-order agreement with T42); `swe-sphere.test.mjs` 4 (T63 / T85
+WS2, mass, 1-day WS5 convergence); `sphere-ic.test.mjs` (every case at T63 / T85 consistent with T42).
+

@@ -9,6 +9,8 @@ const schemeSelect  = document.getElementById('scheme-select');
 const geometrySelect = document.getElementById('geometry-select');
 const speedSlider = document.getElementById('speed-slider');
 const speedVal    = document.getElementById('speed-val');
+const speedUnit   = document.getElementById('speed-unit');
+const resolutionSelect = document.getElementById('resolution-select');
 const sigmaSlider = document.getElementById('sigma-slider');
 const sigmaVal    = document.getElementById('sigma-val');
 const HSlider     = document.getElementById('H-slider');
@@ -107,6 +109,8 @@ let paused     = false;
 let substeps   = parseInt(speedSlider.value);
 let isTwoLayer = true;
 let dirty      = true; // paused: a control changed, redraw one frame (see loop)
+let stepCarry  = 0;    // fractional steps carried between frames (sphere speedScale != 1, T18)
+let msPerStep  = NaN;  // status-line estimate (see loop)
 
 // ── Display option sets ────────────────────────────────────────────────────
 const singleLayerOpts = [
@@ -317,7 +321,7 @@ function showPresetDescription(g) {
 // replaced by a neutral note. applyPreset drives the controls through their own events, so it raises
 // `applyingPreset`; those events must not count as user edits.
 let applyingPreset = false;
-const NOT_PRESET_CONTROLS = new Set(['preset-select', 'geometry-select', 'smooth-check']);
+const NOT_PRESET_CONTROLS = new Set(['preset-select', 'geometry-select', 'resolution-select', 'smooth-check']);
 function markCustom(g) {
   if (!(g.presets?.length) || presetSelect.value === CUSTOM_ID) return;
   const o = new Option('(custom)', CUSTOM_ID);
@@ -448,8 +452,34 @@ function setForcingUI(sim, o) {
   syncForcingUI(sim);
 }
 
+// Resolution select (T18): options from geometry.resolutions (sphere); entries the device cannot run are disabled
+// with the reason as tooltip. Hidden on geometries without resolutions (flat lists it in hiddenControls).
+function applyResolutionUI(sim) {
+  const list = sim.resolutions;
+  while (resolutionSelect.options.length) resolutionSelect.remove(0);
+  if (list) {
+    for (const r of list) {
+      const o = new Option(r.available === false ? `${r.label} (unavailable)` : r.label, r.id);
+      o.disabled = r.available === false;
+      if (r.reason) o.title = r.reason;
+      resolutionSelect.add(o);
+    }
+    resolutionSelect.value = sim.resolution;
+  }
+  updateSpeedUnit(sim);
+}
+
+// Speed slider: steps per frame on flat (and sphere T42); on the sphere it means T42 steps (speed x 600 s of model
+// time per frame), so other resolutions run speed x geometry.speedScale steps per frame (fractions carried over).
+function updateSpeedUnit(sim) {
+  const sc = sim.geometry.speedScale ?? 1;
+  speedUnit.textContent = sc === 1 ? 'steps/frame'
+    : `× ${Math.round(sim.geometry.dt * sc)} s/frame (${+(substeps * sc).toFixed(2)} steps of ${sim.geometry.dt} s)`;
+}
+
 function applyGeometryUI(sim) {
   const g = sim.geometry;
+  applyResolutionUI(sim);
   while (schemeSelect.options.length) schemeSelect.remove(0);
   for (const name of Object.keys(g.schemes)) {
     schemeSelect.add(new Option(SCHEME_LABELS[name] ?? name, name));
@@ -520,7 +550,9 @@ async function main() {
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) { status.textContent = 'No GPU adapter found'; return; }
 
-  const device  = await adapter.requestDevice();
+  // timestamp-query (optional) only drives the ms/step readout in the status line (T18); nothing else uses it.
+  const hasTimestamps = adapter.features.has('timestamp-query');
+  const device  = await adapter.requestDevice(hasTimestamps ? { requiredFeatures: ['timestamp-query'] } : undefined);
   // Test hook (tests/sphere-presets.html embeds this page as index.html?test in an iframe): the parent may wrap
   // the device before any buffer exists, and reads window.__app. Inert on normal page loads.
   const testParent = new URLSearchParams(location.search).has('test') ? window.parent : null;
@@ -577,6 +609,7 @@ async function main() {
   speedSlider.addEventListener('input', () => {
     substeps = parseInt(speedSlider.value);
     speedVal.textContent = substeps;
+    updateSpeedUnit(sim);
   });
 
   sigmaSlider.addEventListener('input', () => {
@@ -715,7 +748,19 @@ async function main() {
 
   geometrySelect.addEventListener('change', () => {
     sim.setGeometry(geometrySelect.value); // resets state; may fall back to default scheme
+    stepCarry = 0; msPerStep = NaN;
     applyGeometryUI(sim);
+  });
+
+  // Resolution (T18): restarts on the new grid, keeps all settings (sim.setResolution). The preset menu, display
+  // list, gain and sliders are unchanged, so only what depends on the grid / dt is refreshed.
+  resolutionSelect.addEventListener('change', () => {
+    sim.setResolution(resolutionSelect.value);
+    stepCarry = 0; msPerStep = NaN;
+    applyResolutionUI(sim);
+    applyHLabels(sim);
+    applyViewUI(sim);
+    syncForcingUI(sim); // DeltaH bound (area-mean depth on the new grid)
   });
 
   caseSelect.addEventListener('change', () => {
@@ -766,6 +811,19 @@ async function main() {
   for (const type of ['input', 'change', 'click']) document.addEventListener(type, () => { dirty = true; });
 
   // ── Render loop ──────────────────────────────────────────────────────────
+  // ms/step readout (status line): every MEASURE_EVERY frames, the GPU time of the frame's simulation passes (scheme
+  // + tracer, between two timestamp writes; render excluded) divided by its steps, exponentially averaged. Without
+  // timestamp-query: the wall time from submit to queue.onSubmittedWorkDone() of the whole frame per step, an upper
+  // bound dominated by per-submit latency at small step counts (shown as '≤').
+  const MEASURE_EVERY = 15;
+  let frameNo = 0, measuring = false;
+  const ts = hasTimestamps ? {
+    set: device.createQuerySet({ type: 'timestamp', count: 2 }),
+    resolve: device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }),
+    read: device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }),
+  } : null;
+  const stamp = (encoder, idx) => encoder.beginComputePass({ label: 'timestamp', timestampWrites: { querySet: ts.set,
+    ...(idx === 0 ? { beginningOfPassWriteIndex: 0 } : { endOfPassWriteIndex: 1 }) } }).end();
   let lastFrame = performance.now();
   function loop(now = performance.now()) {
     const dt = Math.min((now - lastFrame) / 1000, 0.1);
@@ -779,14 +837,31 @@ async function main() {
     dirty = false;
     if (!paused) {
       const encoder = device.createCommandEncoder({ label: 'frame' });
-      sim.tick(encoder, substeps);
+      const sc = sim.geometry.speedScale ?? 1;
+      let n = substeps;
+      if (sc !== 1) { stepCarry += substeps * sc; n = Math.floor(stepCarry + 1e-9); stepCarry -= n; }
+      const measure = n > 0 && !measuring && ++frameNo % MEASURE_EVERY === 0;
+      if (measure && ts) stamp(encoder, 0);
+      if (n > 0) sim.tick(encoder, n);
+      if (measure && ts) { stamp(encoder, 1); encoder.resolveQuerySet(ts.set, 0, 2, ts.resolve, 0); encoder.copyBufferToBuffer(ts.resolve, 0, ts.read, 0, 16); }
       sim.render(encoder, context.getCurrentTexture().createView());
+      const t0 = performance.now();
       device.queue.submit([encoder.finish()]);
+      if (measure) {
+        measuring = true;
+        const done = (ms) => { if (ms > 0) msPerStep = Number.isFinite(msPerStep) ? 0.7 * msPerStep + 0.3 * ms : ms; measuring = false; };
+        if (ts) ts.read.mapAsync(GPUMapMode.READ).then(() => {
+          const [b, e] = new BigUint64Array(ts.read.getMappedRange()); ts.read.unmap();
+          done(Number(e - b) / 1e6 / n);
+        }, () => { measuring = false; });
+        else device.queue.onSubmittedWorkDone().then(() => done((performance.now() - t0) / n));
+      }
     }
     const g = sim.geometry;
     const tText = g.formatTime ? g.formatTime(sim.simTime) : sim.simTime.toFixed(1);
     let extra = g.statusInfo ? ` | ${g.statusInfo()}` : '';
     if (!sim.moisture) extra += ' | moisture off';
+    if (Number.isFinite(msPerStep)) extra += ` | ${ts ? '' : '≤'}${msPerStep < 1 ? msPerStep.toFixed(2) : msPerStep.toFixed(1)} ms/step`;
     if (sim.usesCamera) {
       const c = sim.camera;
       extra += ` | view ${c.lon.toFixed(0)}°E ${c.lat.toFixed(0)}°N ×${(1 / (c.dist - 1)).toFixed(1)}${c.roll ? ` tilt ${c.roll.toFixed(0)}°` : ''}`;

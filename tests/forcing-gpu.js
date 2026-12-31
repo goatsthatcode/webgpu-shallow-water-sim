@@ -10,7 +10,10 @@
 //   6. forcing OFF: never enabled / enabled-then-disabled / infinite taus are bit-identical; dispatch counts;
 //      WS5 300-step state hash == the pre-T13a value; API (partial updates, callback phiEqSpec)
 //   7. no buffer leaks (all sswe-* buffers destroyed by scheme.destroy()), no WebGPU validation errors
+//   8. (T18) T63 / T85 (their dt 400 / 300 s, Phi_eq' from buildPhiEqSpec at that T, as the sim builds it): one forced RK4
+//      step vs CPU, and 1 model day of rest + equinox forcing (defaults) vs CPU with Phi'_00 exactly 0
 import { createSpectralSWE } from '../src/schemes/spectral-swe.js';
+import { RESOLUTIONS } from '../src/geometries/sphere.js';
 import { createSWESphereCPU, DAY } from '../src/spectral/swe-sphere-cpu.js';
 import { specIndex } from '../src/spectral/legendre-cpu.js';
 import { equilibriumPhiSpec, buildPhiEqSpec, FORCING_DEFAULTS, DEG } from '../src/spectral/forcing.js';
@@ -241,6 +244,50 @@ async function main() {
       && Math.abs(fb[SF] - -Math.expm1(-DT / (20 * DAY))) < 1e-9 && Math.abs(fb[SF + 1] - -Math.expm1(-DT / (5 * DAY))) < 1e-9, `k ${fb[SF].toExponential(4)} ${fb[SF + 1].toExponential(4)}`);
     let threw = false; try { D2.setForcing({ phiEqSpec: new Float32Array(10) }); } catch { threw = true; }
     check('wrong-length phiEqSpec throws', threw);
+  }
+
+  // ------------------------------------------------------------ 8. other resolutions (T18)
+  for (const R of RESOLUTIONS.filter((r) => r.id !== 'T42')) {
+    log(`\n== 8. ${R.id} (${R.nlat}x${R.nlon}, dt ${R.dt} s) with forcing ==`);
+    const NGr = R.nlat * R.nlon;
+    const swr = createSWESphereCPU({ T: R.T, nlat: R.nlat, nlon: R.nlon, filter: FILTER });
+    const mk = (state) => {
+      const bufs = [0, 1].map((i) => device.createBuffer({ label: `fc-state-${R.id}-${i}`, size: NGr * 24, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }));
+      const sch = createSpectralSWE(device, { bufs, nx: R.nlon, ny: R.nlat, T: R.T, dt: R.dt });
+      sch.debug.loadCase({ PhiBar: swr.PhiBar, phisSpec: swr.phisSpec, phisGrid: swr.phisGrid, fGrid: swr.fGrid });
+      sch.debug.loadState(state); schemes.push([sch, bufs]); return sch;
+    };
+    { // one forced step from the WS5 IC: solstice zonal mean, DeltaH 2000 m, tau 1 d (delta starts at 0: its diff is
+      // normalised by max |zeta|, same units)
+      const ic = swr.makeIC('ws5'), st = f32state(ic.state);
+      const eq = buildPhiEqSpec({ T: R.T, nlat: R.nlat, nlon: R.nlon, declination: 23.44 * DEG, DeltaH: 2000 });
+      const sch = mk(st);
+      sch.setForcing({ enabled: true, tauRad: DAY, tauDrag: DAY, phiEqSpec: (c) => buildPhiEqSpec({ ...c, declination: 23.44 * DEG, DeltaH: 2000 }) });
+      { const e = device.createCommandEncoder(); sch.debug.encodeStep(e, false); device.queue.submit([e.finish()]); }
+      const { SF: SFr } = sch.debug, x = await readback(device, sch.debug.buffers.state, 3 * SFr);
+      swr.setForcing({ tauRad: DAY, tauDrag: DAY, PhiEqSpec: Float64Array.from(Float32Array.from(eq)) });
+      const r = swr.rk4Step(st, R.dt);
+      const ez = rel(x.subarray(0, SFr), r.zeta), ep = rel(x.subarray(2 * SFr), r.phi);
+      const ed = rel(x.subarray(SFr, 2 * SFr), r.delta) * maxabs(r.delta) / maxabs(r.zeta);
+      check(`${R.id}: one forced step vs CPU (callback phiEqSpec at T${R.T}): zeta, Phi' rel < 1e-5, delta diff / max|zeta| < 1e-5`, sch.dispatchesPerStep === 21 && Math.max(ez, ed, ep) < 1e-5,
+        `zeta ${ez.toExponential(2)} delta ${ed.toExponential(2)} Phi' ${ep.toExponential(2)}`);
+      swr.setForcing(null);
+    }
+    { // 1 model day rest + equinox defaults
+      const ic = swr.makeIC('rest', { depth: 5000 }), st = f32state(ic.state);
+      const eq = buildPhiEqSpec({ T: R.T, nlat: R.nlat, nlon: R.nlon, DeltaH: FORCING_DEFAULTS.DeltaH });
+      const sch = mk(st);
+      sch.setForcing({ enabled: true, tauRad: FORCING_DEFAULTS.tauRad, tauDrag: FORCING_DEFAULTS.tauDrag, phiEqSpec: eq });
+      swr.setForcing({ tauRad: FORCING_DEFAULTS.tauRad, tauDrag: FORCING_DEFAULTS.tauDrag, PhiEqSpec: Float64Array.from(Float32Array.from(eq)) });
+      const steps = Math.round(DAY / R.dt);
+      const sC = swr.run(st, R.dt, steps);
+      await ticks(sch, steps);
+      const { SF: SFr } = sch.debug, x = await readback(device, sch.debug.buffers.state, 3 * SFr);
+      const ep = rel(x.subarray(2 * SFr), sC.phi), ez = rel(x.subarray(0, SFr), sC.zeta);
+      check(`${R.id}: rest + equinox forcing, 1 day (${steps} steps) vs CPU: Phi' rel < 1e-4, zeta rel < 1e-3, Phi'_00 exactly 0`, ep < 1e-4 && ez < 1e-3 && x[2 * SFr] === 0 && x[2 * SFr + 1] === 0,
+        `Phi' ${ep.toExponential(2)} zeta ${ez.toExponential(2)} Phi'_00 ${x[2 * SFr]}`);
+      swr.setForcing(null);
+    }
   }
 
   // ------------------------------------------------------------ timing (informational)

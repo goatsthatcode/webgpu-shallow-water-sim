@@ -19,7 +19,8 @@ window.__appDevice = (device) => {
   device.addEventListener('uncapturederror', (e) => errors.push(e.error.message));
   const orig = device.createBuffer.bind(device);
   device.createBuffer = (d) => {
-    const b = orig(d.label === 'rb' ? d : { ...d, usage: d.usage | GPUBufferUsage.COPY_SRC });
+    // MAP_READ buffers (readback stages, main.js's timestamp readout) may not get COPY_SRC
+    const b = orig(d.label === 'rb' || (d.usage & GPUBufferUsage.MAP_READ) ? d : { ...d, usage: d.usage | GPUBufferUsage.COPY_SRC });
     const bd = b.destroy.bind(b);
     b.destroy = () => { live.delete(b); bd(); };
     live.add(b); if (d.label) latest[d.label] = b;
@@ -123,7 +124,7 @@ async function main() {
     for (let k = 0; k < n; k++) { hmin = Math.min(hmin, st[k]); hmax = Math.max(hmax, st[k]); }
     exp('finite', finite);
     if (g.id === 'sphere') exp(`h range ${hmin.toFixed(0)}..${hmax.toFixed(0)}`, hmin > 100 && hmax < 20000);
-    const key = `${g.id}:${p.id}`;
+    const key = `${g.id}${sim.resolution ?? ''}:${p.id}`; // per resolution (T18): the counts are compared within one
     if (seenLive[key] === undefined) seenLive[key] = live.size;
     else exp(`live buffers ${live.size} vs ${seenLive[key]} at first application`, live.size === seenLive[key]);
     check(`${g.id} preset ${p.id.padEnd(18)}`, errs.length === 0 && errors.length === 0,
@@ -269,6 +270,96 @@ async function main() {
   for (const p of sim.geometry.presets) await applyAndCheck(p);
   $('geometry-select').value = 'sphere'; fire($('geometry-select'), 'change'); await sleep(100);
   log(`live buffers at the end: ${live.size} (sphere, preset menu at default)`);
+
+  // ── T18: resolution select ──────────────────────────────────────────────────────────────────────────────
+  {
+    const rsel = $('resolution-select'), sel = $('preset-select');
+    const RES = { T42: [128, 64, 600], T63: [256, 96, 400], T85: [256, 128, 300] };
+    { // device-limit gating (resolutionFits): defaults fit everything; a 1 MiB binding limit leaves only T42
+      const { resolutionFits, RESOLUTIONS: RL } = await import('../src/geometries/sphere.js');
+      const DEF = { maxStorageBufferBindingSize: 128 * 2 ** 20, maxBufferSize: 256 * 2 ** 20, maxComputeWorkgroupsPerDimension: 65535, maxComputeInvocationsPerWorkgroup: 256, maxComputeWorkgroupSizeX: 256 };
+      const small = { ...DEF, maxStorageBufferBindingSize: 2 ** 20 };
+      check('resolution: all fit the WebGPU default limits; a 1 MiB binding limit disables T63 / T85 only; geometry.resolutions carries available flags',
+        RL.every(r => resolutionFits(r, DEF).ok) && RL.map(r => resolutionFits(r, small).ok).join() === 'true,false,false'
+        && sim.resolutions.every(r => r.available === true) && /MiB/.test(resolutionFits(RL[2], small).reason));
+    }
+    check('resolution: select visible on the sphere, options T42/T63/T85 (all available here), value T42',
+      visible('resolution-select') && [...rsel.options].map(o => o.value).join() === 'T42,T63,T85' && ![...rsel.options].some(o => o.disabled)
+      && rsel.value === 'T42' && sim.resolution === 'T42' && sim.nx === 128 && sim.ny === 64);
+    // a non-default state: mountain preset, then many hand edits (incl. per-case depth of another case and forcing)
+    sel.value = 'mountain'; fire(sel, 'change'); await sleep(50);
+    const setv = (id, v, type = 'input') => { $(id).value = v; fire($(id), type); };
+    $('case-select').value = 'kelvin'; fire($('case-select'), 'change'); setv('H-slider', 800);
+    $('case-select').value = 'ws5'; fire($('case-select'), 'change');
+    $('moisture-check').checked = true; fire($('moisture-check'), 'change');
+    setv('evap-slider', 0.02); setv('prec-slider', 3); setv('qsat-slider', 1.5); setv('lambda-slider', 300); setv('omega-slider', 1.5);
+    setv('sigma-slider', 0.15);
+    $('forcing-check').checked = true; fire($('forcing-check'), 'change');
+    setv('season-slider', 10); setv('taurad-slider', 5); setv('deltah-slider', 2000);
+    $('couple-check').checked = true; fire($('couple-check'), 'change');
+    setv('display-select', '9', 'change'); setv('gain-slider', 9);
+    setv('view-select', 'map', 'change'); $('smooth-check').checked = true; fire($('smooth-check'), 'change');
+    sim.camera.set({ lon: 33, lat: -12, roll: 0, dist: 2.7 });
+    const snap = () => JSON.stringify({ tc: sim.testCase, mode: sim.mode, gain: sim.gain, view: sim.view, smooth: sim.smooth, cam: [sim.camera.lon, sim.camera.lat, sim.camera.dist],
+      terrain: sim.terrain, moist: sim.moisture, ke: sim.k_evap, kp: sim.k_prec, qs: sim.q_sat, lambda: sim.lambda, omega: sim.geometry.sliders['omega-slider'].value, sigma: sim.sigma,
+      forcing: sim.forcing, coupling: sim.couplingActive, kelvinDepth: (sim.geometry.setTestCase('kelvin'), sim.geometry.sliders['H-slider'].value) + (sim.geometry.setTestCase('ws5'), 0),
+      scheme: sim.scheme, preset: sel.value,
+      ui: [$('case-select').value, $('display-select').value, $('gain-slider').value, $('view-select').value, $('smooth-check').checked, $('terrain-check').checked, $('moisture-check').checked,
+        $('evap-slider').value, $('prec-slider').value, $('qsat-slider').value, $('lambda-slider').value, $('omega-slider').value, $('sigma-slider').value, $('forcing-check').checked,
+        $('season-slider').value, $('taurad-slider').value, $('deltah-slider').value, $('couple-check').checked, $('speed-slider').value, visible('terrain-check'), visible('couple-check')] });
+    const before = snap();
+    check('resolution: test state set up (ws5, terrain, moisture, lambda 300, omega 1.5, forcing + coupling on, wind speed, map + smooth, menu custom)',
+      sim.testCase === 'ws5' && sim.terrain && sim.lambda === 300 && sim.forcingEnabled && sim.couplingActive && sim.mode === 9 && sim.view === 'map' && sel.value === 'custom');
+    await runSteps(40);
+    for (const r of ['T63', 'T85', 'T42', 'T85', 'T63']) {
+      rsel.value = r; fire(rsel, 'change'); await sleep(30);
+      const [nx, ny, dt] = RES[r];
+      const after = snap();
+      check(`resolution -> ${r}: grid ${sim.nx}x${sim.ny}, dt ${sim.geometry.dt}, t = 0, select shows it, every setting and control kept`,
+        sim.resolution === r && rsel.value === r && sim.nx === nx && sim.ny === ny && sim.geometry.dt === dt && sim.step === 0 && after === before && sim.forcingEnabled,
+        after === before ? '' : `\n   before ${before}\n   after  ${after}`);
+      const unit = $('speed-unit').textContent;
+      check(`resolution ${r}: speedScale ${sim.geometry.speedScale}, speed label "${unit}"`, sim.geometry.speedScale === 600 / dt && (r === 'T42' ? unit === 'steps/frame' : unit.includes(`steps of ${dt} s`)));
+      await runSteps(Math.round(40 * 600 / dt)); // same model time at every T
+      const n = sim.nx * sim.ny, st = await readback(device, latest['state-0'], n * 6 * 4);
+      let ok = true, hmin = Infinity; for (let k = 0; k < 3 * n; k++) if (!Number.isFinite(st[k])) ok = false; for (let k = 0; k < n; k++) hmin = Math.min(hmin, st[k]);
+      check(`resolution ${r}: 40 T42-steps of model time later finite (h_min ${hmin.toFixed(0)} m), no validation errors`, ok && hmin > 4000 && errors.length === 0);
+    }
+    // presets at T85 (resolution stays, the presets' checks and the leak check per preset as above)
+    rsel.value = 'T85'; fire(rsel, 'change'); await sleep(30);
+    for (const pass of [1, 2]) { // second pass: leak check against the first application at T85
+      log(`-- presets at T85, pass ${pass} --`);
+      for (const p of sim.geometry.presets) {
+        await applyAndCheck(p);
+        if (sim.resolution !== 'T85' || rsel.value !== 'T85') check(`preset ${p.id} keeps the resolution`, false);
+      }
+    }
+    // 30 switches among resolutions and flat via the controls; the live buffer count returns to its start value
+    sel.value = 'default'; fire(sel, 'change'); await sleep(50);
+    rsel.value = 'T42'; fire(rsel, 'change'); await sleep(30);
+    await runSteps(10);
+    const live0 = live.size;
+    const seq = ['T63', 'T85', 'flat', 'T42', 'T85', 'flat', 'T63', 'T42'];
+    let flatHidden = true, sphereShown = true, comeBack = true;
+    for (let k = 0; k < 30; k++) {
+      const target = seq[k % seq.length];
+      if (target === 'flat') {
+        const prev = sim.resolution;
+        $('geometry-select').value = 'flat'; fire($('geometry-select'), 'change'); await sleep(20);
+        flatHidden &&= !visible('resolution-select') && sim.resolution === null;
+        await runSteps(5);
+        $('geometry-select').value = 'sphere'; fire($('geometry-select'), 'change'); await sleep(20);
+        comeBack &&= sim.resolution === prev && rsel.value === prev; // flat -> sphere returns at the last resolution
+      } else { rsel.value = target; fire(rsel, 'change'); await sleep(20); }
+      sphereShown &&= visible('resolution-select') && sim.geometry.id === 'sphere';
+      await runSteps(5);
+    }
+    if (sim.resolution !== 'T42') { rsel.value = 'T42'; fire(rsel, 'change'); }
+    sel.value = 'default'; fire(sel, 'change'); await sleep(50);
+    await runSteps(10);
+    check('resolution: hidden on flat, shown on the sphere throughout 30 switches; flat -> sphere comes back at the last resolution', flatHidden && sphereShown && comeBack);
+    check(`resolution: no buffer leak over 30 resolution / geometry switches (live ${live.size} vs ${live0})`, live.size === live0);
+  }
   check('no WebGPU validation errors', errors.length === 0, errors.slice(0, 3).join(' | '));
   log(`\nRESULT: ${failed ? 'FAIL (' + failed + ')' : 'PASS'}`);
 }

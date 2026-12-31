@@ -123,10 +123,14 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     tracer.setMeanNeeded(effLambda() !== 0 && !!scheme.needsPrecipMean);
   }
 
-  function build(id, wantedScheme) {
+  // Per-geometry factory options remembered across geometry switches (sphere: { resolution }, T18), so flat -> sphere
+  // comes back at the last chosen resolution. Page start: none (sphere default T42).
+  const geoOpts = {};
+
+  function build(id, wantedScheme, carry) {
     const factory = geometries[id];
     if (!factory) throw new Error(`unknown geometry '${id}'`);
-    geometry = factory(device);
+    geometry = factory(device, { ...(geoOpts[id] ?? {}), ...(carry ? { carry } : {}) });
     ({ nx, ny } = geometry);
     swe      = geometry.createState();
     params   = createParams(device, nx, ny, geometry.dt);
@@ -280,8 +284,32 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     return schemeName;
   }
 
+  // Resolution switch (T18; geometries with `resolutions`, i.e. the sphere): rebuilds the geometry and all
+  // per-geometry resources like setGeometry (grid shapes differ, so the run restarts at t = 0), but keeps every user
+  // choice: the geometry's own state (test case, per-case depths, omega: geometry.carryState()), and here the display
+  // mode and gain, view, bilinear flag, camera, terrain overlay, moisture switch and rates, lambda, sigma, forcing
+  // settings (re-applied by makeScheme; Phi_eq' is rebuilt at the new T) and the scheme. No-op for the current id.
+  function setResolution(id) {
+    const list = geometry.resolutions;
+    if (!list) throw new Error(`geometry '${geometry.id}' has no resolutions`);
+    const r = list.find(x => x.id === id);
+    if (!r) throw new Error(`unknown resolution '${id}' for geometry '${geometry.id}'`);
+    if (r.available === false) throw new Error(`resolution ${id} is not available on this device: ${r.reason}`);
+    if (id === geometry.resolution) return;
+    const gid = geometry.id, wanted = schemeName, carry = geometry.carryState?.();
+    const keep = { gain, view: viewDef?.id, smooth };
+    teardown();
+    step = 0;
+    geoOpts[gid] = { ...(geoOpts[gid] ?? {}), resolution: id };
+    build(gid, wanted, carry);
+    gain = keep.gain;
+    if (keep.view) { selectView(keep.view); smooth = keep.smooth; }
+  }
+
   return {
-    tick, render, redraw, reset, setScheme, setGeometry, setTestCase, setGeometryParam, setView,
+    tick, render, redraw, reset, setScheme, setGeometry, setResolution, setTestCase, setGeometryParam, setView,
+    get resolution()  { return geometry.resolution ?? null; },
+    get resolutions() { return geometry.resolutions ?? null; },
     get nx() { return nx; },
     get ny() { return ny; },
     get geometry() { return geometry; },

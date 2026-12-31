@@ -51,7 +51,7 @@
     <label>
       speed
       <input type="range" id="speed-slider" min="1" max="30" step="1" value="2" style="width:110px">
-      <span class="val" id="speed-val">2</span><span class="dim">steps/frame</span>
+      <span class="val" id="speed-val">2</span><span class="dim" id="speed-unit">steps/frame</span>
     </label>
     <span class="dim">|</span>
     <button id="reset-btn">reset</button>
@@ -59,6 +59,11 @@
     <label>
       geometry
       <select id="geometry-select"></select>
+    </label>
+    <span class="dim">|</span>
+    <label id="resolution-label" title="Spectral resolution of the sphere (triangular truncation T and Gaussian grid). Changing it restarts the run at t = 0 on the new grid but keeps the test case, display, view, moisture, forcing and slider settings. Cost per model day grows with T (T85 costs about 5-6× T42 on a desktop GPU, up to ~10× where the GPU is already busy at T42); the speed slider keeps its model time per frame (speed × 600 s), so higher resolutions run more, shorter steps per frame (dt 600 / 400 / 300 s).">
+      resolution
+      <select id="resolution-select"></select>
     </label>
     <span class="dim">|</span>
     <label id="case-label" style="display:none" title="Initial condition (sphere only). Changing it resets. WS2/WS5 are Williamson et al. (1992) cases 2 and 5; the bump case uses the sigma slider for its width.">
