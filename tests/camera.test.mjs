@@ -131,6 +131,8 @@ for (const [lo, la, roll] of [[0, 0, 0], [180, 0, 0], [-120.5, 33.3, 0], [45, 60
     u.length === 16 && near(u[0], b.right[0], 1e-6) && near(u[5], b.up[1], 1e-6) && near(u[7], FOV_TAN, 1e-6)
     && near(u[10], b.fwd[2], 1e-6) && near(u[11], 3.2, 1e-6) && u[12] === 1 && u[14] === 2 && u[13] > 0);
   check('uniform: terrain contour spacing in slot 15 (default 0 = off)', u[15] === 0 && viewUniform(cam, { terrain: 500 })[15] === 500);
+  { const w = viewUniform(cam, { sun: { lon: 90, lat: 23.5 } }), v = lonLatToVec(90, 23.5);
+    check('uniform: sun marker (T13b): 20 floats, unit vector in 16..18, flag 1 in 19; default stays 16 floats', w.length === 20 && [0, 1, 2].every(k => near(w[16 + k], v[k], 1e-6)) && w[19] === 1 && viewUniform(cam).length === 16 && Array.from(w.subarray(0, 16)).every((x, k) => x === viewUniform(cam)[k])); }
   check('graticule fainter when zoomed out', graticuleOpacity(8) < graticuleOpacity(3.2) && graticuleOpacity(3.2) < graticuleOpacity(1.25));
 }
 

@@ -36,6 +36,13 @@
 //     with a cached createSHTCPU at (T, nlat, nlon) (what the UI calls; pass scheme.T, nlat, nlon)
 //   forcingFactors(dt, tauRad, tauDrag) -> { kRad, kDrag } = 1 - exp(-dt/tau) (0 = off for tau <= 0 / null / Infinity)
 //   (the step is written Phi' <- Phi' - kRad (Phi' - Phi_eq'), zeta <- zeta - kDrag zeta: same as above)
+//   DIURNAL CYCLE (T13b, 'point-sun' only): the sun's longitude is a function of ABSOLUTE model time,
+//     lonS(t) = lon0 - 2 pi t/dayLength   (westward: the sun moves west across the surface, like Earth),
+//   evaluated in float64 with the turn count reduced first, never accumulated (no drift for any dt or run length).
+//   Phi_eq'(t) = the spectrum built once for lonS = 0, rotated by lonS(t): c_l^m <- c_l^m e^{-i m lonS}.
+//   The split step of the step from t_n to t_n + dt uses the MIDPOINT t_n + dt/2 (second order in dt).
+//   sunLon(t, { lon0, dayLength }) -> lonS in [0, 2 pi);  rotationTable(T, lonS) -> Float64Array(2 (T+1)) of
+//   (cos(m lonS), sin(m lonS)), m = 0..T (computed per m in f64: what the GPU gets);  rotateSpec(T, spec, lonS) -> rotated copy
 //   FORCING_DEFAULTS (see docs/SPEC-T13-forcing.md 'T13a results' for how they were chosen)
 
 import { createSHTCPU } from './sht-cpu.js';
@@ -90,3 +97,33 @@ export function buildPhiEqSpec({ T, nlat, nlon, a = 6.37122e6, ...opts }) {
 // k = 1 - exp(-dt/tau) via expm1 (accurate for tau >> dt); 0 = process off (tau <= 0, null, Infinity, NaN)
 const kOf = (dt, tau) => (tau > 0 && Number.isFinite(tau) ? -Math.expm1(-dt / tau) : 0);
 export function forcingFactors(dt, tauRad, tauDrag) { return { kRad: kOf(dt, tauRad), kDrag: kOf(dt, tauDrag) }; }
+
+// ---------------------------------------------------------------- diurnal cycle (T13b)
+const TWO_PI = 2 * Math.PI;
+// Subsolar longitude (rad, [0, 2 pi)) at model time t (s): lon0 - 2 pi t / dayLength (dayLength in s). The fractional
+// number of turns is taken first, so the error is ~1e-16 turns however long the run is.
+export function sunLon(t, { lon0 = 0, dayLength = 86400 } = {}) {
+  const turns = t / dayLength;
+  let x = lon0 - TWO_PI * (turns - Math.floor(turns));
+  x -= TWO_PI * Math.floor(x / TWO_PI);
+  return x >= TWO_PI ? 0 : x; // x can round to 2 pi from below
+}
+
+// (cos(m lonS), sin(m lonS)) for m = 0..T, interleaved. Each entry is evaluated directly in f64 (m lonS <= 85 x 2 pi,
+// f64 error ~1e-13 rad), unlike an in-kernel f32 cos(m * lonS) whose argument alone carries ~3e-5 rad of rounding at T85.
+export function rotationTable(T, lonS, out = new Float64Array(2 * (T + 1))) {
+  for (let m = 0; m <= T; m++) { out[2 * m] = Math.cos(m * lonS); out[2 * m + 1] = Math.sin(m * lonS); }
+  return out;
+}
+
+// Phi_eq' of the point sun at longitude lonS from the one for lonS = 0: coefficient (l, m) times e^{-i m lonS}
+// (spectral layout: m-major triangle, interleaved re/im; f = sum c e^{i m lambda}, so f(lambda - lonS) has c e^{-i m lonS}).
+export function rotateSpec(T, spec, lonS, out = new Float64Array(spec.length)) {
+  const tab = rotationTable(T, lonS);
+  let i = 0;
+  for (let m = 0; m <= T; m++) {
+    const c = tab[2 * m], s = tab[2 * m + 1];
+    for (let l = m; l <= T; l++, i += 2) { out[i] = spec[i] * c + spec[i + 1] * s; out[i + 1] = spec[i + 1] * c - spec[i] * s; }
+  }
+  return out;
+}

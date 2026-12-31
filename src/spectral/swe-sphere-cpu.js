@@ -53,6 +53,9 @@
 //   sw.setForcing({ tauRad, tauDrag, PhiEqSpec } | null) -> the installed forcing (or null); also the
 //       constructor option `forcing`. tau in s (<= 0 / null / Infinity = that process off), PhiEqSpec =
 //       spectral Phi_eq' (forcing.js equilibriumPhiSpec; (0,0) is forced to 0; default zeros).
+//       Diurnal cycle (T13b): optional `diurnal: { dayLength (s), lon0 (rad) }`; PhiEqSpec is then the point-sun spectrum for
+//       lonS = 0 and each split step uses it rotated to lonS(t) = lon0 - 2 pi t/dayLength at the step MIDPOINT
+//       (forcing.js sunLon / rotateSpec). Without `diurnal` nothing changes (bit-identical static forcing).
 //   sw.applyForcing(state, dt, forcing = sw.forcing) -> new state (the split step used by rk4Step)
 //   sw.heightGrid(state) -> free-surface h on the grid (m)
 //   sw.diagnostics(state) -> { mass, energy, enstrophy, hmin, hmax, ... }
@@ -60,7 +63,7 @@
 
 import { createSHTCPU } from './sht-cpu.js';
 import { specIndex, forwardCPU, inverseCPU, specOffset } from './legendre-cpu.js';
-import { forcingFactors } from './forcing.js';
+import { forcingFactors, sunLon, rotateSpec } from './forcing.js';
 
 // ---------------------------------------------------------------------------
 // Fast transforms: numerically equivalent re-implementation of the four sht-cpu.js
@@ -197,6 +200,7 @@ export function createSWESphereCPU({
     if (PhiEqSpec.length !== nsf) throw new Error(`setForcing: PhiEqSpec length ${PhiEqSpec.length} != ${nsf}`);
     PhiEqSpec[0] = 0; PhiEqSpec[1] = 0;
     const f = { tauRad: fc.tauRad ?? Infinity, tauDrag: fc.tauDrag ?? Infinity, PhiEqSpec };
+    if (fc.diurnal) f.diurnal = { dayLength: fc.diurnal.dayLength, lon0: fc.diurnal.lon0 ?? 0 };
     const { kRad, kDrag } = forcingFactors(1, f.tauRad, f.tauDrag);
     return (sw.forcing = kRad === 0 && kDrag === 0 ? null : f);
   }
@@ -265,7 +269,9 @@ export function createSWESphereCPU({
 
   function applyForcing(s, dt, fc = sw.forcing) {
     if (!fc) return s;
-    const { kRad, kDrag } = forcingFactors(dt, fc.tauRad, fc.tauDrag), eq = fc.PhiEqSpec;
+    const { kRad, kDrag } = forcingFactors(dt, fc.tauRad, fc.tauDrag);
+    // s.t is the END of the step (rk4Step sets it before calling): the moving sun uses the midpoint s.t - dt/2
+    const eq = fc.diurnal ? rotateSpec(T, fc.PhiEqSpec, sunLon(s.t - dt / 2, fc.diurnal)) : fc.PhiEqSpec;
     const o = { zeta: s.zeta, delta: s.delta, phi: s.phi, t: s.t };
     if (kDrag) { o.zeta = Float64Array.from(s.zeta, (x) => x - kDrag * x); o.delta = Float64Array.from(s.delta, (x) => x - kDrag * x); }
     if (kRad) { o.phi = new Float64Array(nsf); for (let i = 0; i < nsf; i++) o.phi[i] = s.phi[i] - kRad * (s.phi[i] - eq[i]); }

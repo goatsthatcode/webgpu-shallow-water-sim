@@ -23,7 +23,7 @@ window.__appDevice = (device) => {
     const b = orig(d.label === 'rb' || (d.usage & GPUBufferUsage.MAP_READ) ? d : { ...d, usage: d.usage | GPUBufferUsage.COPY_SRC });
     const bd = b.destroy.bind(b);
     b.destroy = () => { live.delete(b); bd(); };
-    live.add(b); if (d.label) latest[d.label] = b;
+    b.__l = d.label; live.add(b); if (d.label) latest[d.label] = b;
     return b;
   };
 };
@@ -55,7 +55,7 @@ async function main() {
   const visible = (id) => { const el = $(id); const g = el.closest('label') ?? el; return W.getComputedStyle(g).display !== 'none'; };
 
   check('page starts on the sphere with test case bump, moisture on', sim.geometry.id === 'sphere' && sim.testCase === 'bump' && $('moisture-check').checked);
-  const FCTRL = ['forcing-check', 'fmode-select', 'season-slider', 'sunlon-slider', 'deltah-slider', 'taurad-slider', 'taudrag-slider', 'couple-check'];
+  const FCTRL = ['forcing-check', 'fmode-select', 'season-slider', 'sunlon-slider', 'deltah-slider', 'taurad-slider', 'taudrag-slider', 'couple-check', 'diurnal-check', 'daylen-slider'];
   check('forcing: checkbox default off and shown; sub-controls hidden while off', !$('forcing-check').checked && !sim.forcingEnabled && visible('forcing-check') && FCTRL.slice(1).every(id => !visible(id)));
   check('preset menu visible on the sphere', $('preset-label').style.display !== 'none' && $('preset-select').options.length >= 12,
     `(${[...$('preset-select').options].map(o => o.value).join(', ')})`);
@@ -102,11 +102,17 @@ async function main() {
       exp(`forcing enabled ${f.enabled}`, f.enabled === !!fp?.enabled && $('forcing-check').checked === !!fp?.enabled);
       if (fp) {
         exp(`forcing values ${JSON.stringify(f)}`, f.mode === fp.mode && near(f.declination, fp.declination) && near(f.subsolarLon, fp.subsolarLon) && near(f.DeltaH, fp.DeltaH)
-          && near(f.tauRad, fp.tauRad) && f.tauDrag === fp.tauDrag && f.couple === !!fp.couple);
+          && near(f.tauRad, fp.tauRad) && f.tauDrag === fp.tauDrag && f.couple === !!fp.couple && f.diurnal === !!fp.diurnal && (fp.dayLength === undefined || near(f.dayLength, fp.dayLength)));
         exp('forcing controls show the values', $('fmode-select').value === fp.mode && near(+$('season-slider').value, fp.declination) && near(+$('sunlon-slider').value, fp.subsolarLon)
           && near(+$('deltah-slider').value, fp.DeltaH) && near(+$('taurad-slider').value, fp.tauRad) && near(+$('taudrag-slider').value, fp.tauDrag) && $('couple-check').checked === !!fp.couple);
         exp('forcing sub-controls visible (sun longitude only for point-sun, coupling only with moisture)', ['fmode-select', 'season-slider', 'deltah-slider', 'taurad-slider', 'taudrag-slider'].every(visible)
           && visible('sunlon-slider') === (fp.mode === 'point-sun') && visible('couple-check') === sim.moisture);
+        { // diurnal cycle (T13b): checkbox / day-length controls follow the preset; shown only in point-sun (slider only while on)
+          const on = !!fp.diurnal && fp.mode === 'point-sun';
+          exp('diurnal controls: checkbox shown iff point-sun, day length + sun readout shown iff the cycle is on',
+            visible('diurnal-check') === (fp.mode === 'point-sun') && visible('daylen-slider') === on && $('diurnal-check').checked === !!fp.diurnal && sim.diurnalActive === on);
+          if (on) exp(`day length slider ${$('daylen-slider').value} want ${fp.dayLength}; sun readout ${$('sunnow-val').textContent}`, near(+$('daylen-slider').value, fp.dayLength) && near(+$('sunnow-val').textContent, Math.round(fp.subsolarLon) % 360));
+        }
         exp(`DeltaH ${f.DeltaH} <= 0.6 x depth ${sim.maxDeltaH}`, f.DeltaH <= sim.maxDeltaH + 1e-9);
         exp(`coupling ${sim.couplingActive}`, sim.couplingActive === (!!fp.couple && sim.moisture));
       } else {
@@ -125,8 +131,11 @@ async function main() {
     exp('finite', finite);
     if (g.id === 'sphere') exp(`h range ${hmin.toFixed(0)}..${hmax.toFixed(0)}`, hmin > 100 && hmax < 20000);
     const key = `${g.id}${sim.resolution ?? ''}:${p.id}`; // per resolution (T18): the counts are compared within one
-    if (seenLive[key] === undefined) seenLive[key] = live.size;
-    else exp(`live buffers ${live.size} vs ${seenLive[key]} at first application`, live.size === seenLive[key]);
+    // the moving-sun table ring (T13b) is created lazily on the scheme's first diurnal step and then lives as long as the
+    // scheme (not a leak), so a preset applied before the first diurnal preset would otherwise see one buffer fewer in pass 1
+    const nLive = [...live].filter((b) => b.__l !== 'sswe-forcing-rot').length;
+    if (seenLive[key] === undefined) seenLive[key] = nLive;
+    else exp(`live buffers ${nLive} vs ${seenLive[key]} at first application`, nLive === seenLive[key]);
     check(`${g.id} preset ${p.id.padEnd(18)}`, errs.length === 0 && errors.length === 0,
       `${errs.length ? 'mismatch: ' + errs.join('; ') : ''} | t=${g.formatTime ? g.formatTime(sim.simTime) : sim.simTime.toFixed(1)} h ${hmin.toPrecision(5)}..${hmax.toPrecision(5)} gain ${sim.gain} | ${errors.slice(0, 2).join(' / ')}`);
   }
@@ -238,6 +247,27 @@ async function main() {
     $('taurad-slider').value = 4; fire($('taurad-slider'), 'input');
     sel.value = 'solstice-winter-jet'; fire(sel, 'change'); await sleep(50);
     check('solstice-winter-jet: declination 23.5, tau_rad back to 10 (presets set all forcing values)', sim.forcing.declination === 23.5 && sim.forcing.tauRad === 10 && +$('season-slider').value === 23.5, `slider ${$('season-slider').value}`);
+    // diurnal cycle UI (T13b)
+    sel.value = 'tidally-locked'; fire(sel, 'change'); await sleep(50);
+    check('diurnal: tidally-locked preset is static; checkbox shown (point-sun), day-length slider hidden, sun lon slider shown', !sim.forcing.diurnal && visible('diurnal-check') && !visible('daylen-slider') && visible('sunlon-slider'));
+    $('diurnal-check').checked = true; fire($('diurnal-check'), 'change'); await sleep(30);
+    check('diurnal: ticking the checkbox shows day length + sun readout, menu shows (custom), sim active',
+      sim.diurnalActive && visible('daylen-slider') && +$('daylen-slider').value === sim.forcing.dayLength && $('daylen-val').textContent === String(sim.forcing.dayLength) && sel.value === 'custom');
+    $('daylen-slider').value = 36; fire($('daylen-slider'), 'input');
+    check('diurnal: day length slider reaches the sim and its label (36 h)', sim.forcing.dayLength === 36 && $('daylen-val').textContent === '36');
+    await runSteps(72); // 72 x 600 s = 12 h of a 36 h day = 120 deg westward from 180 E
+    check('diurnal: the sun readout moves with the model clock (180 E -> 60 E after 12 h of a 36 h day)', near(sim.subsolarLonNow, 60, 1e-6), `${sim.subsolarLonNow}`);
+    await sleep(1); sim.redraw(device.createCommandEncoder(), W.document.getElementById('canvas').getContext('webgpu').getCurrentTexture().createView());
+    $('fmode-select').value = 'zonal-mean'; fire($('fmode-select'), 'change'); await sleep(30);
+    check('diurnal: zonal-mean mode hides the diurnal controls (the day average has no cycle)', !visible('diurnal-check') && !visible('daylen-slider') && !sim.diurnalActive);
+    $('fmode-select').value = 'point-sun'; fire($('fmode-select'), 'change'); await sleep(30);
+    check('diurnal: back to point-sun: the setting is remembered and active again', visible('diurnal-check') && visible('daylen-slider') && sim.diurnalActive);
+    for (const id of ['diurnal-cycle', 'slow-day']) {
+      sel.value = id; fire(sel, 'change'); await sleep(50);
+      check(`${id}: preset applied (diurnal on, point-sun, controls shown, step 0, readout ${$('sunnow-val').textContent})`, sim.diurnalActive && sim.step === 0 && sel.value === id && visible('daylen-slider'));
+    }
+    sel.value = 'solstice-winter-jet'; fire(sel, 'change'); await sleep(50);
+    check('diurnal: a preset without the cycle (solstice-winter-jet, zonal-mean) leaves it off', !sim.forcing.diurnal && !visible('diurnal-check') && !visible('daylen-slider'));
     sel.value = 'rossby-wave'; fire(sel, 'change'); await sleep(50);
     check('a non-forcing preset switches forcing off and hides its controls (settings kept)', !sim.forcingEnabled && !$('forcing-check').checked && FCTRL.slice(1).every(id => !visible(id)) && sim.forcing.declination === 23.5);
     sel.value = 'sun-moisture'; fire(sel, 'change'); await sleep(50);

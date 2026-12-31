@@ -89,10 +89,12 @@ export function project(cam, lon, lat, aspect) {
   return { x: dot(d, right) / (z * FOV_TAN * aspect), y: dot(d, up) / (z * FOV_TAN) };
 }
 
-// View uniform, 16 f32 (struct View in sphere-display.wgsl).
-export function viewUniform(cam, { aspect = 1, interp = false, graticule, terrain = 0 } = {}) {
+// View uniform, 16 f32 (struct View in sphere-display.wgsl), or 20 f32 when a sun marker is given (T13b):
+// sun = { lon, lat } in degrees -> slots 16..18 = unit vector of the subsolar point, slot 19 = 1 (marker on).
+// The renderer pads a 16-float array with zeros (marker off), so the default uniform is unchanged.
+export function viewUniform(cam, { aspect = 1, interp = false, graticule, terrain = 0, sun = null } = {}) {
   const { right, up, fwd, dist } = cameraBasis(cam);
-  const out = new Float32Array(16);
+  const out = new Float32Array(sun ? 20 : 16);
   out.set(right, 0);
   out.set(up, 4);        out[7] = FOV_TAN;
   out.set(fwd, 8);       out[11] = dist;
@@ -100,6 +102,7 @@ export function viewUniform(cam, { aspect = 1, interp = false, graticule, terrai
   out[13] = graticule ?? graticuleOpacity(dist);
   out[14] = aspect;
   out[15] = terrain; // terrain overlay contour spacing in m (0 = off)
+  if (sun) { out.set(lonLatToVec(sun.lon, sun.lat), 16); out[19] = 1; }
   return out;
 }
 

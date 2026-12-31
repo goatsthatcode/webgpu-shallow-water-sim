@@ -52,6 +52,10 @@ fn fs(in: VertOut) -> @location(0) vec4f {
     hs_fw = fwidth(hs);
   }
 
+  // Sun marker distance (uniform control flow); no-op while View.sun.w = 0.
+  let sun_d = sun_chord(p);
+  let sun_fw = fwidth(sun_d);
+
   // Outside: space plus the atmosphere glow (continuous with the inside rim term at b = 1).
   let glow = exp(-(max(b, 1.0) - 1.0) * 28.0);
   let outside = SPACE + ATMO * 0.50 * glow;
@@ -68,6 +72,7 @@ fn fs(in: VertOut) -> @location(0) vec4f {
   let lon_ok = 1.0 - smoothstep(3.0, 8.0, px_lon);
   let g = max(grid_line_aa(dlon, px_lon) * lon_ok, grid_line_aa(dlat, px_lat));
   col = mix(col, vec3f(1.0), view.misc.y * g * facing);
+  col = sun_overlay(col, sun_d, sun_fw);
 
   col = col * mix(0.30, 1.0, pow(nv, 0.4)) + ATMO * 0.50 * pow(1.0 - nv, 3.0);
   return vec4f(mix(outside, col, cov), 1.0);

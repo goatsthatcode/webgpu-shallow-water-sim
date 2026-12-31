@@ -254,7 +254,7 @@
       <span class="val" id="season-val">0.0</span>
     </label>
     <span class="dim">|</span>
-    <label id="sunlon-label" title="Longitude of the point sun (degrees east, 0..360). Only for the point-sun mode.">
+    <label id="sunlon-label" title="Longitude of the point sun (degrees east, 0..360). Only for the point-sun mode. With the diurnal cycle on, the sun moves from here (this is its longitude at t = 0; moving the slider later puts the sun there at once).">
       sun lon <span class="hint">(°E)</span>
       <input type="range" id="sunlon-slider" min="0" max="360" step="5" value="180" style="width:90px">
       <span class="val" id="sunlon-val">180</span>
@@ -280,6 +280,20 @@
     <span class="dim">|</span>
     <label id="couple-label" title="Moisture follows the temperature: the saturation humidity uses the forced, evolving temperature (the height field) instead of a fixed warm-equator profile, so evaporation and rain follow the warm belt as the sun moves. Needs moisture on.">
       <input type="checkbox" id="couple-check"> couple moisture to temperature
+    </label>
+  </div>
+
+  <!-- Row 7: diurnal cycle (T13b; sphere, forcing on, point-sun mode only: see sim.hiddenControls) -->
+  <div class="controls-row">
+    <label id="diurnal-label" title="Diurnal cycle: the point sun moves WEST across the planet (as on Earth), one lap per day length, so the warm patch follows it around instead of sitting on one spot. The response is only large when the relaxation time is not much longer than the day (try tau_rad about 1 day or less).">
+      <input type="checkbox" id="diurnal-check"> diurnal cycle (moving sun)
+    </label>
+    <span class="dim">|</span>
+    <label id="daylen-label" title="Length of the solar day: time for the sun to circle the planet once, in hours (3 to 240; 24 = Earth). The 'sun lon' slider is the longitude at t = 0 (and where the sun is right now when you move it). The speed slider sets model time per frame: at speed 1 a 24 h day takes about 2.4 s at 60 fps.">
+      day length <span class="hint">(hours)</span>
+      <input type="range" id="daylen-slider" min="3" max="240" step="1" value="24" style="width:90px">
+      <span class="val" id="daylen-val">24</span>
+      <span class="hint">sun at <span id="sunnow-val">180</span>°E</span>
     </label>
   </div>
 

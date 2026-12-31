@@ -3,7 +3,7 @@ import { withParams } from './params.js';
 // Fullscreen-quad renderer (scheme-agnostic). Shader comes from geometry.renderConfig, or, for
 // geometries with several views (geometry.views = [{ id, wgsl, aspect, ... }], sphere: map + globe), one
 // pipeline per view; all views share one bind group layout (Params, state, tracer, precip, accum, a
-// 64-byte View uniform owned by the renderer, and the geometry's metricBuf). Flat has no views and keeps
+// 80-byte View uniform owned by the renderer, and the geometry's metricBuf). Flat has no views and keeps
 // the original layout:'auto' path, bit for bit.
 export function createRenderer(device, canvasFormat, geometry, swe, tracer, params) {
   return geometry.views
@@ -77,7 +77,7 @@ function createMultiViewRenderer(device, canvasFormat, geometry, swe, tracer, pa
     });
   }
   const viewBuf = device.createBuffer({
-    label: 'render-view', size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    label: 'render-view', size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
   const bgs = [0, 1].map(s => [0, 1].map(t => device.createBindGroup({
     label: `render-s${s}-t${t}`, layout: bgl, entries: [
@@ -91,6 +91,7 @@ function createMultiViewRenderer(device, canvasFormat, geometry, swe, tracer, pa
     ],
   })));
 
+  const viewScratch = new Float32Array(20); // 16-float View + sun marker (zeros = off)
   let current = geometry.defaultView ?? geometry.views[0].id;
   return {
     destroy() { viewBuf.destroy(); },
@@ -98,9 +99,10 @@ function createMultiViewRenderer(device, canvasFormat, geometry, swe, tracer, pa
       if (!pipelines[id]) throw new Error(`unknown view '${id}'`);
       current = id;
     },
-    // viewData: Float32Array(16) View uniform (src/camera.js viewUniform), written before the pass.
+    // viewData: Float32Array(16 or 20) View uniform (src/camera.js viewUniform), written before the pass.
     draw(encoder, view, sweCur, viewData) {
-      device.queue.writeBuffer(viewBuf, 0, viewData);
+      viewScratch.fill(0); viewScratch.set(viewData);
+      device.queue.writeBuffer(viewBuf, 0, viewScratch);
       const pass = encoder.beginRenderPass({
         colorAttachments: [{
           view,

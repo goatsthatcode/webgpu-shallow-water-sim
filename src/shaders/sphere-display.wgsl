@@ -62,11 +62,13 @@
 //   up.w   : tan(fov/2) (vertical)       fwd.w  : camera distance from the centre (sphere radius = 1)
 //   misc.x : 1 = bilinear sampling       misc.y : graticule opacity       misc.z : canvas aspect (w/h)
 //   misc.w : terrain overlay: contour spacing in metres of h_s (0 = overlay off, the default)
+//   sun.xyz: unit vector of the subsolar point (point-sun forcing, T13b);  sun.w : marker on (1) / off (0, the default)
 struct View {
   right: vec4f,
   up:    vec4f,
   fwd:   vec4f,
   misc:  vec4f,
+  sun:   vec4f,
 }
 
 const PI: f32 = 3.14159265358979;
@@ -235,5 +237,20 @@ fn terrain_overlay(col: vec3f, hs: f32, fw: f32) -> vec3f {
   let lines = select(0.0, terrain_line(abs(hs - k * step), fw), k >= 1.0);
   c = mix(c, TERRAIN_LINE, 0.85 * lines);
   c = mix(c, TERRAIN_RIM, 0.90 * terrain_line(abs(hs - TERRAIN_EDGE), fw));
+  return c;
+}
+
+// Sun marker (T13b): a small yellow dot with a dark rim at the subsolar point (View.sun), drawn only while sun.w > 0.
+// p: unit vector of the surface point; fw: fwidth(chord) taken by the caller in uniform control flow.
+const SUN_R: f32 = 0.030;   // dot radius (chord length on the unit sphere, ~1.7 degrees)
+const SUN_RIM: f32 = 0.014; // rim width
+fn sun_chord(p: vec3f) -> f32 { return length(p - view.sun.xyz); }
+fn sun_overlay(col: vec3f, d: f32, fw: f32) -> vec3f {
+  if (view.sun.w <= 0.0) { return col; }
+  let a = max(fw, 1e-4);
+  let dot_cov = clamp((SUN_R - d) / a + 0.5, 0.0, 1.0);
+  let rim_cov = clamp((SUN_R + SUN_RIM - d) / a + 0.5, 0.0, 1.0);
+  var c = mix(col, vec3f(0.10, 0.07, 0.0), 0.85 * rim_cov);
+  c = mix(c, vec3f(1.0, 0.92, 0.15), dot_cov);
   return c;
 }

@@ -4,7 +4,7 @@ import { createTracer }       from './tracer-state.js';
 import { createRenderer }     from './render.js';
 import { GAMMA }              from './tracer-physics.js';
 import { createCamera }       from './camera.js';
-import { buildPhiEqSpec, FORCING_DEFAULTS } from './spectral/forcing.js';
+import { buildPhiEqSpec, FORCING_DEFAULTS, sunLon } from './spectral/forcing.js';
 
 const DAY = 86400;
 export const DELTAH_MAX_FRAC = 0.6; // DeltaH <= 0.6 x mean depth (docs/SPEC-T13-forcing.md: the cold pole must keep a positive depth)
@@ -52,7 +52,14 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     enabled: false, couple: false, mode: FORCING_DEFAULTS.mode, declination: 0,
     subsolarLon: (FORCING_DEFAULTS.subsolarLon * 180) / Math.PI, DeltaH: FORCING_DEFAULTS.DeltaH,
     tauRad: FORCING_DEFAULTS.tauRad / DAY, tauDrag: FORCING_DEFAULTS.tauDrag / DAY, // days; tauDrag Infinity = drag off
+    // Diurnal cycle (T13b): the point sun moves WEST across the surface, one lap per `dayLength` hours (the solar day),
+    // starting from `subsolarLon` at t = 0. Active only in 'point-sun' mode (zonal-mean is already the day average).
+    diurnal: false, dayLength: 24,
   };
+  // Subsolar longitude (deg) at t = 0 of the CURRENT moving-sun phase law: = forcing.subsolarLon after reset / rebuild, and
+  // re-anchored when the day length changes mid-run so the sun does not jump (lon(t) = sunLon0 - 360 t/dayLength).
+  let sunLon0 = forcing.subsolarLon;
+  const diurnalActive = () => forcing.enabled && forcing.diurnal && forcing.mode === 'point-sun';
   let onForcingChange = null; // main.js hook: the sim changed a forcing value itself (DeltaH clamp)
 
   // ── Per-geometry resources (rebuilt by setGeometry) ──────────────────────
@@ -104,10 +111,13 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     const days = (d) => (d === Infinity ? Infinity : d * DAY);
     if (!forcing.enabled) { s.setForcing({ enabled: false }); return; }
     const o = { enabled: true, tauRad: days(forcing.tauRad), tauDrag: days(forcing.tauDrag) };
+    const moving = diurnalActive();
+    o.diurnal = { enabled: moving, dayLength: forcing.dayLength * 3600, lon0: sunLon0 * Math.PI / 180 };
     if (full) {
       const f = forcing;
+      // moving sun: the scheme rotates the lonS = 0 spectrum itself
       o.phiEqSpec = (ctx) => buildPhiEqSpec({ ...ctx, mode: f.mode, declination: f.declination * Math.PI / 180,
-        subsolarLon: f.subsolarLon * Math.PI / 180, DeltaH: f.DeltaH });
+        subsolarLon: moving ? 0 : f.subsolarLon * Math.PI / 180, DeltaH: f.DeltaH });
     }
     s.setForcing(o);
   }
@@ -139,6 +149,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     selectView(geometry.defaultView ?? geometry.views?.[0].id);
     swe.uploadIC(sigma);
     tracer.reset();
+    sunLon0 = forcing.subsolarLon;
     gain = defaultGainFor(mode); // display default per geometry (and display mode)
     schemeName = wantedScheme && geometry.schemes[wantedScheme] ? wantedScheme : geometry.defaultScheme;
     clampDeltaH();
@@ -179,7 +190,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
 
     // Geometries without a tracer: one scheme call for all substeps.
     if (geometry.supportsTracer === false) {
-      scheme.tick(encoder, substeps);
+      scheme.tick(encoder, substeps, step);
       step += substeps;
       return;
     }
@@ -194,12 +205,12 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     // report, well under 0.1 ms per step on the dev GPU). Trade-off: more interpolations = more SL
     // smoothing than fewer, longer steps.
     if (!moisture) { // moisture off: SWE only, no tracer encoded
-      scheme.tick(encoder, substeps);
+      scheme.tick(encoder, substeps, step);
       step += substeps;
       return;
     }
     for (let s = 0; s < substeps; s++) {
-      scheme.tick(encoder, 1);
+      scheme.tick(encoder, 1, step + s); // step index = the model clock of the moving sun (T13b)
       tracer.tick(encoder, scheme.readBuf);
     }
     step += substeps;
@@ -213,13 +224,17 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   }
 
   function render(encoder, view) {
-    renderer.draw(encoder, view, scheme.readBuf, viewDef && camera.uniform({ aspect: viewDef.aspect, interp: smooth, terrain: terrain ? (geometry.terrainInfo?.step ?? 0) : 0 }));
+    renderer.draw(encoder, view, scheme.readBuf, viewDef && camera.uniform({ aspect: viewDef.aspect, interp: smooth, terrain: terrain ? (geometry.terrainInfo?.step ?? 0) : 0,
+      // sun marker (T13b): while the point-sun forcing is on, a dot at the subsolar point (lon follows the moving sun)
+      sun: forcing.enabled && forcing.mode === 'point-sun' ? { lon: currentSunLon(), lat: forcing.declination } : null }));
   }
 
   function reset() {
     step = 0;
+    sunLon0 = forcing.subsolarLon;
     swe.uploadIC(sigma); // may change the mean depth (rest / bump / kelvin cases follow the depth slider)
     if (clampDeltaH()) { pushForcing(scheme, true); syncCoupling(); onForcingChange?.(); }
+    else if (diurnalActive()) pushForcing(scheme, false); // sun back to the slider longitude at t = 0
     scheme.setCur(0);
     tracer.reset();
   }
@@ -261,9 +276,24 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     syncLatent();
   }
 
+  // Sun longitude (deg) at the model clock: sunLon0 - 360 t/dayLength (forcing.js sunLon, f64, turns reduced first).
+  const currentSunLon = () => (diurnalActive()
+    ? (sunLon(step * geometry.dt, { lon0: sunLon0 * Math.PI / 180, dayLength: forcing.dayLength * 3600 }) * 180) / Math.PI
+    : forcing.subsolarLon);
+  // lon0 such that the sun is at lonNow (deg) at time t (s) for a day of `hours`
+  function anchorLon(lonNow, t, hours) {
+    const turns = t / (hours * 3600);
+    return (((lonNow + 360 * (turns - Math.floor(turns))) % 360) + 360) % 360;
+  }
+
+  // Phase law through the slider longitude AT THE CURRENT TIME (t = 0 after reset / rebuild, so the slider = longitude at t = 0).
+  const anchorToSlider = () => { sunLon0 = anchorLon(forcing.subsolarLon, step * geometry.dt, forcing.dayLength); };
+
   // Forcing setters. Spectrum parameters rebuild Phi_eq' (~1 ms) and re-upload it; taus only move 2 rates.
   function setForcingValue(key, v, full) {
     forcing[key] = v;
+    if (key === 'subsolarLon') { anchorToSlider(); if (diurnalActive()) full = false; } // moving sun: only the phase moves
+    if (key === 'mode') anchorToSlider();
     if (key === 'DeltaH') clampDeltaH();
     pushForcing(scheme, full);
     if (key === 'DeltaH' && couplingOn()) syncCoupling();
@@ -366,7 +396,11 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
       const fc = geometry.forcingControls; // sphere: sub-controls only while forcing is on, sun longitude only for point-sun, coupling only with moisture
       if (fc) {
         if (!forcing.enabled) h.push(...fc.sub);
-        else { if (forcing.mode !== 'point-sun') h.push(fc.sunLon); if (!moisture) h.push(fc.couple); }
+        else {
+          if (forcing.mode !== 'point-sun') h.push(fc.sunLon, fc.diurnal);
+          if (!diurnalActive()) h.push(fc.dayLength);
+          if (!moisture) h.push(fc.couple);
+        }
       }
       return h;
     },
@@ -382,6 +416,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
       on = !!on;
       if (on === forcing.enabled) return;
       forcing.enabled = on;
+      anchorToSlider();
       clampDeltaH();
       pushForcing(scheme, true);
       syncCoupling();
@@ -392,6 +427,24 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     setDeltaH(m) { setForcingValue('DeltaH', Math.max(0, m), true); },
     setTauRad(days) { setForcingValue('tauRad', days, false); },
     setTauDrag(days) { setForcingValue('tauDrag', days, false); }, // Infinity = drag off
+    // Diurnal cycle (T13b). setDiurnal switches the moving point sun (kept while the mode is zonal-mean, where it has no
+    // effect); setDayLength (hours, > 0) re-anchors the sun at its current longitude so it does not jump.
+    setDiurnal(on) {
+      on = !!on;
+      if (on === forcing.diurnal) return;
+      forcing.diurnal = on;
+      anchorToSlider();
+      pushForcing(scheme, true);
+    },
+    setDayLength(hours) {
+      if (!(hours > 0)) throw new Error('day length must be > 0 hours');
+      if (diurnalActive()) sunLon0 = anchorLon(currentSunLon(), step * geometry.dt, hours);
+      forcing.dayLength = hours;
+      pushForcing(scheme, false);
+    },
+    // Subsolar longitude now (deg east, [0, 360)): the moving sun's current position, else the slider value.
+    get subsolarLonNow() { return currentSunLon(); },
+    get diurnalActive() { return diurnalActive(); },
     setCoupleMoisture(on) { forcing.couple = !!on; syncCoupling(); },
     get coupleMoisture() { return forcing.couple; },
     get couplingActive() { return couplingOn(); },

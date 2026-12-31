@@ -8,13 +8,16 @@
 //   4. full model with forcing: Phi'_00 exactly 0 every step, grid mass to roundoff; single-mode relaxation and
 //      drag e-folding with dynamics running (tau << dynamical time scales)
 //   5. stability: tau_rad, tau_drag from 1 h to 100 d at dt = 600 s (2 days each, finite)
+//   8. (T13b) diurnal cycle: rotated base spectrum == rebuilt spectrum at the shifted sun (exact for grid-multiple shifts, aliasing
+//      level for arbitrary ones), sun phase after n steps at dt 600/400/300 == f64 formula (no drift), coefficient phase advance
+//      m w t, period D of the forced response, zonal-mean (m=0) part independent of the sun, diurnal off bit-identical, mass
 //   --long 6. equinox spin-up from rest (100 d): zonal-mean u vs gradient-wind balance with the model's own
 //      height gradient; jet speed / latitude; eddy energy (barotropic instability?) and 7. solstice asymmetry
 import { createSWESphereCPU, DAY } from '../src/spectral/swe-sphere-cpu.js';
 import { specIndex, specOffset } from '../src/spectral/legendre-cpu.js';
 import { createSHTCPU } from '../src/spectral/sht-cpu.js';
 import { dailyMeanInsolation, pointSunInsolation, insolationGrid, equilibriumPhiSpec, buildPhiEqSpec,
-  forcingFactors, FORCING_DEFAULTS, QREF, DEG } from '../src/spectral/forcing.js';
+  forcingFactors, FORCING_DEFAULTS, QREF, DEG, sunLon, rotationTable, rotateSpec } from '../src/spectral/forcing.js';
 
 const LONG = process.argv.includes('--long');
 let fails = 0;
@@ -271,6 +274,96 @@ if (LONG) {
   check('solstice: winter (SH) jet stronger than summer (NH) jet', Ls.ub[Ls.js] > Ls.ub[Ls.jn], `SH ${Ls.ub[Ls.js].toFixed(2)} m/s @ ${(lat[Ls.js] / DEG).toFixed(1)}, NH ${Ls.ub[Ls.jn].toFixed(2)} m/s @ ${(lat[Ls.jn] / DEG).toFixed(1)}`);
   check('solstice day 100: gradient-wind balance < 3% (20..85)', ws < 0.03, `max ${(100 * ws).toFixed(2)} %`);
 } else console.log('\n(skipping the 100-day spin-up runs; pass --long)');
+
+
+// ============================================================ 8. diurnal cycle (T13b)
+console.log('\n== 8. diurnal cycle (moving point sun) ==');
+{
+  const base = equilibriumPhiSpec(S, { mode: 'point-sun', subsolarLon: 0, DeltaH: 1000, g: sw.g });
+  // 8a. rotated base == rebuilt spectrum at the shifted sun
+  const dgrid = 2 * Math.PI / nlon;
+  let eGrid = 0;
+  for (const k of [1, 5, 37, 64, 100]) eGrid = Math.max(eGrid, rel(rotateSpec(T, base, k * dgrid), equilibriumPhiSpec(S, { mode: 'point-sun', subsolarLon: k * dgrid, DeltaH: 1000, g: sw.g })));
+  check('rotated lon_s = 0 spectrum == rebuilt spectrum for sun shifts of whole grid cells (rel < 1e-12)', eGrid < 1e-12, `max rel ${eGrid.toExponential(2)}`);
+  let eAny = 0;
+  for (const lon of [0.1, 0.77, 2.5, 3.9, 5.5]) eAny = Math.max(eAny, rel(rotateSpec(T, base, lon), equilibriumPhiSpec(S, { mode: 'point-sun', subsolarLon: lon, DeltaH: 1000, g: sw.g })));
+  info(`arbitrary shifts: rel diff to a rebuild ${eAny.toExponential(2)} (the kinked terminator aliases onto the 128-point grid differently for every sun position: the rebuilt spectrum is NOT shift invariant, the rotated one is exactly invariant)`);
+  check('rotated vs rebuilt at arbitrary shifts: only grid-aliasing difference (rel < 5e-3)', eAny < 5e-3);
+  const r0 = rotateSpec(T, base, 1.234);
+  check('rotation preserves (0,0) = 0, Im(m=0) = 0, |c_l^m| and the m = 0 column exactly', r0[0] === 0 && r0[1] === 0 && Array.from({ length: T + 1 }, (_, l) => r0[2 * l + 1]).every((v) => v === 0)
+    && Array.from({ length: T + 1 }, (_, l) => r0[2 * l] === base[2 * l]).every(Boolean));
+  let ampErr = 0; for (let i = 0; i < SF; i += 2) ampErr = Math.max(ampErr, Math.abs(Math.hypot(r0[i], r0[i + 1]) - Math.hypot(base[i], base[i + 1])));
+  check('rotation preserves every |c_l^m| (<= 1e-9 m^2/s^2)', ampErr < 1e-9, `max ${ampErr.toExponential(2)}`);
+
+  // 8b. sun phase law
+  const D = 24 * 3600, lon0 = 2.0;
+  const exact = (t) => { const x = lon0 - 2 * Math.PI * t / D; return ((x % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI); };
+  const angDiff = (a, b) => { let d = Math.abs(a - b) % (2 * Math.PI); return Math.min(d, 2 * Math.PI - d); };
+  let worstP = 0;
+  for (const dt of [600, 400, 300]) for (const n of [0, 1, 7, 144, 1000, 123456, 1e7]) worstP = Math.max(worstP, angDiff(sunLon(n * dt, { lon0, dayLength: D }), exact(n * dt)));
+  check('sun phase after n steps (dt 600/400/300, n up to 1e7 = 190 model years) == f64 formula', worstP < 1e-9, `max ${worstP.toExponential(2)} rad`);
+  // the same time reached at different dt gives the same sun
+  check('sun longitude depends on model time only: 144 x 600 s == 216 x 400 s == 288 x 300 s', sunLon(144 * 600, { lon0, dayLength: D }) === sunLon(216 * 400, { lon0, dayLength: D }) && sunLon(216 * 400, { lon0, dayLength: D }) === sunLon(288 * 300, { lon0, dayLength: D }));
+  check('sun moves WEST (lon decreases), one lap per day length; t = 0 gives lon0',
+    sunLon(0, { lon0, dayLength: D }) === lon0 && sunLon(3600, { lon0, dayLength: D }) < lon0 && angDiff(sunLon(D, { lon0, dayLength: D }), lon0) < 1e-12 && angDiff(sunLon(D / 4, { lon0, dayLength: D }), lon0 - Math.PI / 2) < 1e-12);
+
+  // 8c. coefficient phase advances by m w t
+  let wp = 0;
+  for (const [l, m] of [[1, 1], [3, 1], [2, 2], [7, 5], [20, 12], [40, 30]]) {
+    const i = 2 * specIndex(T, l, m);
+    if (Math.hypot(base[i], base[i + 1]) < 1e-6) continue;
+    const a0 = Math.atan2(base[i + 1], base[i]);
+    for (const t of [0, 3600, 7 * 3600, 20.5 * 3600, 3 * D + 1234]) {
+      const rt = rotateSpec(T, base, sunLon(t, { lon0: 0, dayLength: D }));
+      const adv = Math.atan2(rt[i + 1], rt[i]) - a0, expect = m * 2 * Math.PI * t / D; // westward sun: arg c increases by m w t
+      wp = Math.max(wp, angDiff(adv, expect));
+    }
+  }
+  check('arg c_l^m advances by exactly m w t (several (l, m), t up to 3 days)', wp < 1e-9, `max ${wp.toExponential(2)} rad`);
+
+  // 8d. dynamics: linear model, rest, tau_rad 0.5 d, tau_drag 1 d, D = 24 h
+  const swl = createSWESphereCPU({ T, nlat, nlon, filter: FILTER, linear: true });
+  const runL = (diurnal, days) => {
+    const ic = swl.makeIC('rest', { depth: 1000 });
+    swl.setForcing({ tauRad: 0.5 * DAY, tauDrag: DAY, PhiEqSpec: diurnal ? base : rotateSpec(T, base, lon0), // fixed sun at lon0 (the rotated spectrum, not a rebuild: see 8a)
+      ...(diurnal ? { diurnal: { dayLength: D, lon0 } } : {}) });
+    let st = ic.state; const out = {};
+    for (let n = 1; n <= days * DAY / DT; n++) { st = swl.rk4Step(st, DT); if (n * DT % (DAY / 4) === 0) out[n * DT / DAY] = st; }
+    swl.setForcing(null);
+    return out;
+  };
+  const dyn = runL(true, 9), sta = runL(false, 9);
+  // m = 0 block of phi: independent of the sun position (the rotation does not touch m = 0) in a linear model
+  const m0 = 2 * (T + 1);
+  let e0 = 0; for (const k of [3, 6, 9]) e0 = Math.max(e0, rel(dyn[k].phi.subarray(0, m0), sta[k].phi.subarray(0, m0)));
+  check('linear model: the zonal-mean (m = 0) response to the moving sun == that to a fixed sun (rel < 1e-9)', e0 < 1e-9, `max rel ${e0.toExponential(2)}`);
+  // periodic response: state at t and t + D equal after the transients (e^{-9 d / 1 d} ~ 1e-4 of the start)
+  const per = rel(dyn[9].phi, dyn[8].phi), half = rel(dyn[9].phi, dyn[8.5].phi);
+  check('linear model: forced response is periodic with the day length (state(9 d) == state(8 d), differs from state(8.5 d))', per < 2e-3 && half > 0.05, `rel ${per.toExponential(2)} vs half-day ${half.toExponential(2)}`);
+  // the m >= 1 part lags the sun, rotating with it: c(t) e^{+i m lonS(t)} (the sun-fixed frame) is ~stationary
+  let fr = 0, ref = 0;
+  { const i = 2 * specIndex(T, 2, 2), v = (k) => { const c = dyn[k].phi, a = sunLon(k * DAY, { lon0, dayLength: D }); const x = c[i], y = c[i + 1]; return [x * Math.cos(2 * a) - y * Math.sin(2 * a), x * Math.sin(2 * a) + y * Math.cos(2 * a)]; };
+    const a = v(8), b = v(8.25), c = v(8.5); fr = Math.hypot(a[0] - c[0], a[1] - c[1]); ref = Math.hypot(a[0], a[1]); info(`sun-frame c_2^2 at 8, 8.25, 8.5 d: ${a.map((x) => x.toFixed(3))} | ${b.map((x) => x.toFixed(3))} | ${c.map((x) => x.toFixed(3))}`); }
+  check('sun-fixed frame: c_2^2 e^{2 i lonS} is stationary after spin-up (rel < 1e-3)', fr / ref < 1e-3, `${(fr / ref).toExponential(2)}`);
+}
+{
+  // 8e. nonlinear model: mass, diurnal off bit-identical, tau_rad = 1 h and 3 h day stable
+  const base = equilibriumPhiSpec(S, { mode: 'point-sun', subsolarLon: 0, DeltaH: 600, g: sw.g });
+  const run = (fc, nsteps) => { const ic = sw.makeIC('rest', { depth: 1000 }); sw.setForcing(fc); let s = ic.state; let m00 = 0; for (let n = 0; n < nsteps; n++) { s = sw.rk4Step(s, DT); m00 = Math.max(m00, Math.abs(s.phi[0]), Math.abs(s.phi[1])); } sw.setForcing(null); return { s, m00 }; };
+  const a = run({ tauRad: DAY, tauDrag: 5 * DAY, PhiEqSpec: base, diurnal: { dayLength: 24 * 3600, lon0: Math.PI } }, 288);
+  check('diurnal full model, 2 days: Phi\'_00 stays exactly 0, finite', a.m00 === 0 && a.s.phi.every(Number.isFinite), `max |Phi'_00| ${a.m00}`);
+  const eqS = equilibriumPhiSpec(S, { mode: 'point-sun', subsolarLon: Math.PI, DeltaH: 600, g: sw.g });
+  const x1 = run({ tauRad: DAY, tauDrag: 5 * DAY, PhiEqSpec: eqS }, 100), x2 = run({ tauRad: DAY, tauDrag: 5 * DAY, PhiEqSpec: eqS, diurnal: undefined }, 100);
+  check('no diurnal field: identical to the static forced run (bit-exact)', bitsEq(x1.s.phi, x2.s.phi) && bitsEq(x1.s.zeta, x2.s.zeta));
+  // an infinitely long day is a static sun (m w t = 0): same trajectory to roundoff
+  const x3 = run({ tauRad: DAY, tauDrag: 5 * DAY, PhiEqSpec: rotateSpec(T, eqS, 0), diurnal: { dayLength: 1e30, lon0: 0 } }, 100);
+  const x4 = run({ tauRad: DAY, tauDrag: 5 * DAY, PhiEqSpec: eqS }, 100);
+  check('day length -> infinity, lon0 = 180 deg: equals the static sun at 180 deg', rel(x3.s.phi, x4.s.phi) < 1e-9, `rel ${rel(x3.s.phi, x4.s.phi).toExponential(2)}`);
+  // stability: tau_rad 1 h, tau_drag 1 h, 3 h day, dt 600 s (the sun moves 20 degrees per step)
+  const b = run({ tauRad: 3600, tauDrag: 3600, PhiEqSpec: base, diurnal: { dayLength: 3 * 3600, lon0: 0 } }, 144);
+  check('stability: tau_rad = tau_drag = 1 h, 3 h day, dt 600 s (sun moves 20 deg/step), 1 day: finite, max |h anomaly| bounded', b.s.phi.every(Number.isFinite) && maxabs(sw.heightGrid(b.s)) < 5000,
+    `max Phi' coefficient ${maxabs(b.s.phi).toExponential(2)}`);
+}
 
 console.log(fails ? `\n${fails} FAILED` : '\nALL PASS');
 process.exit(fails ? 1 : 0);

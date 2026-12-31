@@ -43,6 +43,16 @@
 //   Otherwise nothing extra is recorded and the T7b pipelines run unchanged (bit-identical). Each call
 //   re-uploads the 2 rate floats; a new phiEqSpec uploads SF floats. Takes effect from the next recorded step.
 //   forcingEnabled (getter) = whether the forcing dispatch is currently recorded; forcing = current settings.
+//   Diurnal cycle (T13b): setForcing({ diurnal: { enabled, dayLength (s), lon0 (rad) } }) with phiEqSpec = the point-sun
+//   spectrum for subsolar longitude 0 (forcing.js; with the sun at lon0 at t = 0 and moving WEST, lonS(t) = lon0 - 2 pi
+//   t/dayLength). While enabled the forcing dispatch is the separate kernel swe-forcing-diurnal.wgsl (lazily compiled) which
+//   rotates the spectrum, c_l^m e^{-i m lonS}, from a per-step table of (cos, sin)(m lonS) made in float64 from the ABSOLUTE
+//   model time of the step midpoint (n + 1/2) dt (no accumulation, no f32 argument error). Step index n: tick(encoder,
+//   substeps, step0) takes the index of the first recorded step (sim.js passes its step counter, so the sun follows the
+//   model clock across scheme rebuilds); without step0 an internal counter (steps recorded since setCur(0)) is used.
+//   Each recorded step writes its table into a ring of 4096 slots (queue.writeBuffer at record time) that the kernel reads
+//   with a dynamic offset: any number of substeps per encoder (<= 4096) is exact. Diurnal off = the static kernel and
+//   the unchanged step lists (bit-identical to before T13b).
 // setCur(1): ignored (there is no second buffer; sim.setScheme passes the previous scheme's readBuf,
 //   which is always 0 on the sphere).
 //
@@ -65,6 +75,8 @@
 
 import sweWGSL from '../spectral/swe-sphere.wgsl?raw';
 import forcingWGSL from '../spectral/swe-forcing.wgsl?raw';
+import forcingDiurnalWGSL from '../spectral/swe-forcing-diurnal.wgsl?raw';
+import { sunLon, rotationTable } from '../spectral/forcing.js';
 import { createFFT } from '../spectral/fft.js';
 import { buildLegendre, triSize, specOffset } from '../spectral/legendre-cpu.js';
 import { validateSHT } from '../spectral/sht-cpu.js';
@@ -131,8 +143,12 @@ export function createSpectralSWE(device, ctx) {
   const precipRateScale = ctx.precipRateScale ?? 1;
   let lambda = 0;
   // radiative forcing (T13a): settings, lazily created buffer [Phi_eq' (SF) | kr, kd, 0, 0] and dispatch
-  const forcing = { enabled: false, tauRad: Infinity, tauDrag: Infinity };
+  const forcing = { enabled: false, tauRad: Infinity, tauDrag: Infinity, diurnal: { enabled: false, dayLength: 86400, lon0: 0 } };
   let forcK = { kRad: 0, kDrag: 0 }, forcBuf = null, forcDisp = null;
+  // diurnal cycle (T13b): ring of per-step rotation tables + the dispatch reading the slot at `diurnalOffset`
+  const RING = 4096, ROT_STRIDE = Math.ceil(2 * (T + 1) / 64) * 64; // floats per slot, 256-byte aligned
+  let rotBuf = null, diurnalDisp = null, diurnalOffset = 0, ringPos = 0, stepCount = 0;
+  const rot32 = new Float32Array(2 * (T + 1));
 
   // ---------------------------------------------------------------- pipelines + bind groups
   const module = device.createShaderModule({
@@ -187,18 +203,24 @@ export function createSpectralSWE(device, ctx) {
   let prodStepSrc = null; // [...srcList, ...stepList(latent fwd_tend)], built on the first lambda != 0
   const latentOn = () => lambda !== 0;
   const forcingOn = () => forcing.enabled && (forcK.kRad !== 0 || forcK.kDrag !== 0);
+  const diurnalOn = () => forcingOn() && forcing.diurnal.enabled;
   // forcing variants of the step lists: the forcing dispatch goes after F[3] (s_n updated + filtered)
   // and before D.invS (synthesis of s_{n+1}), i.e. index 18 of stepList; [latent] cached lazily
-  const withForcing = (list) => [...list.slice(0, 18), forcDisp, ...list.slice(18)];
-  const prodForc = [null, null];
+  const withForcing = (list, fd = forcDisp) => [...list.slice(0, 18), fd, ...list.slice(18)];
+  const prodForc = [null, null], prodDiurnal = [null, null]; // [latent]; the diurnal lists use the moving-sun dispatch
   const prodList = () => {
     if (!forcingOn()) return latentOn() ? (prodStepSrc ??= [...srcList, ...stepList(getFwd(false, true))]) : prodStep;
     const lt = latentOn();
+    if (forcing.diurnal.enabled) {
+      ensureDiurnal();
+      return (prodDiurnal[+lt] ??= lt ? [...srcList, ...withForcing(stepList(getFwd(false, true)), diurnalDisp)] : withForcing(prodStep, diurnalDisp));
+    }
     return (prodForc[+lt] ??= lt ? [...srcList, ...withForcing(stepList(getFwd(false, true)))] : withForcing(prodStep));
   };
   const debugStep = (keep) => {
     const l = stepList(getFwd(keep, latentOn()));
-    return [...(latentOn() ? srcList : []), ...(forcingOn() ? withForcing(l) : l)];
+    if (diurnalOn()) ensureDiurnal();
+    return [...(latentOn() ? srcList : []), ...(forcingOn() ? withForcing(l, diurnalOn() ? diurnalDisp : forcDisp) : l)];
   };
 
   function ensureForcing() {
@@ -208,11 +230,48 @@ export function createSpectralSWE(device, ctx) {
     const fp = device.createComputePipeline({ label: 'apply_forcing', layout: 'auto', compute: { module: fmod, entryPoint: 'apply_forcing' } });
     forcDisp = disp(fp, { 0: B.state, 1: forcBuf }, ...specWG);
   }
+  // moving-sun kernel: explicit bind group layout (dynamic offset on the rotation table), own module + pipeline
+  function ensureDiurnal() {
+    ensureForcing();
+    if (diurnalDisp) return;
+    rotBuf = mkBuf('forcing-rot', RING * ROT_STRIDE);
+    const S = GPUShaderStage.COMPUTE;
+    const bgl = device.createBindGroupLayout({ label: 'diurnal-bgl', entries: [
+      { binding: 0, visibility: S, buffer: { type: 'storage' } },
+      { binding: 1, visibility: S, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: S, buffer: { type: 'read-only-storage', hasDynamicOffset: true, minBindingSize: 8 * (T + 1) } },
+      { binding: 3, visibility: S, buffer: { type: 'read-only-storage' } },
+    ] });
+    const dmod = device.createShaderModule({ label: 'swe-forcing-diurnal', code: `const TRUNC: u32 = ${T}u;\nconst NLAT: u32 = ${nlat}u;\n` + forcingDiurnalWGSL });
+    const dp = device.createComputePipeline({ label: 'apply_forcing_diurnal', layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+      compute: { module: dmod, entryPoint: 'apply_forcing_diurnal' } });
+    const bg = device.createBindGroup({ layout: bgl, entries: [
+      { binding: 0, resource: { buffer: B.state } }, { binding: 1, resource: { buffer: forcBuf } },
+      { binding: 2, resource: { buffer: rotBuf, offset: 0, size: 8 * (T + 1) } }, { binding: 3, resource: { buffer: B.consts } },
+    ] });
+    diurnalDisp = (pass) => { pass.setPipeline(dp); pass.setBindGroup(0, bg, [diurnalOffset]); pass.dispatchWorkgroups(...specWG); };
+  }
+  // Prepare the sun position of step n (index since t = 0): write its table into the next ring slot and aim the dispatch at it.
+  function prepareStep(n) {
+    const t = (n + 0.5) * dt; // midpoint of the step t_n .. t_n + dt; exact in f64 for any step count
+    const tab = rotationTable(T, sunLon(t, { lon0: forcing.diurnal.lon0, dayLength: forcing.diurnal.dayLength }));
+    for (let i = 0; i < tab.length; i++) rot32[i] = tab[i];
+    const slot = ringPos++ % RING;
+    diurnalOffset = slot * ROT_STRIDE * 4;
+    device.queue.writeBuffer(rotBuf, diurnalOffset, rot32);
+  }
   const kOf = (tau) => (tau > 0 && Number.isFinite(tau) ? -Math.expm1(-dt / tau) : 0);
   function setForcing(opts = {}) {
     if (opts.enabled !== undefined) forcing.enabled = !!opts.enabled;
     if (opts.tauRad !== undefined) forcing.tauRad = opts.tauRad ?? Infinity;
     if (opts.tauDrag !== undefined) forcing.tauDrag = opts.tauDrag ?? Infinity;
+    if (opts.diurnal) {
+      const d = opts.diurnal, c = forcing.diurnal;
+      if (d.enabled !== undefined) c.enabled = !!d.enabled;
+      if (d.dayLength !== undefined) c.dayLength = d.dayLength;
+      if (d.lon0 !== undefined) c.lon0 = d.lon0;
+      if (!(c.dayLength > 0)) throw new Error('setForcing: diurnal.dayLength must be > 0 (s)');
+    }
     const needBuf = forcing.enabled || opts.phiEqSpec != null;
     if (needBuf) ensureForcing();
     if (opts.phiEqSpec != null) {
@@ -268,6 +327,7 @@ export function createSpectralSWE(device, ctx) {
       encodeList(encoder, [...(latentOn() ? srcList : []), D.pw, D.fftF, F[0]], 'sswe-stage0');
     },
     encodeStep(encoder, keep = true) {
+      if (diurnalOn()) { ensureDiurnal(); prepareStep(stepCount++); }
       encodeList(encoder, debugStep(keep), 'sswe-step');
     },
     encodeOutput(encoder) { encodeList(encoder, [D.out], 'sswe-out'); },
@@ -278,10 +338,17 @@ export function createSpectralSWE(device, ctx) {
   };
 
   return {
-    tick(encoder, substeps = 1) {
+    tick(encoder, substeps = 1, step0) {
+      const list = prodList(); // before the pass: may lazily create pipelines
+      const moving = list.includes(diurnalDisp) && diurnalDisp != null;
+      if (moving && substeps > RING) throw new Error(`spectral-swe: at most ${RING} substeps per tick with the diurnal cycle`);
+      const n0 = step0 ?? stepCount;
       const pass = encoder.beginComputePass({ label: 'spectral-swe' });
-      const list = prodList();
-      for (let s = 0; s < substeps; s++) for (const d of list) d(pass);
+      for (let s = 0; s < substeps; s++) {
+        if (moving) prepareStep(n0 + s);
+        for (const d of list) d(pass);
+      }
+      stepCount += substeps;
       D.out(pass);
       pass.end();
     },
@@ -294,7 +361,8 @@ export function createSpectralSWE(device, ctx) {
     get lambda() { return lambda; },
     setForcing,
     get forcingEnabled() { return forcingOn(); },
-    get forcing() { return { ...forcing, ...forcK }; },
+    get forcing() { return { ...forcing, diurnal: { ...forcing.diurnal }, ...forcK }; },
+    get diurnalEnabled() { return diurnalOn(); },
     // The scheme caches f in its own grid buffer (copied from bufs[0] block 5 only at setCur(0)).
     // Call after rewriting block 5 to change f mid-run without resetting the state. ic_pw also
     // writes gridP, which is scratch (rewritten by the first pointwise pass of every step).
@@ -306,7 +374,7 @@ export function createSpectralSWE(device, ctx) {
     setCur(c) {
       // Only buffer 0 exists for this scheme; setCur(1) (scheme switch from a ping-pong scheme
       // with readBuf 1) cannot happen on the sphere and is ignored.
-      if (c === 0) init();
+      if (c === 0) { init(); stepCount = 0; }
     },
     destroy() { for (const b of owned) b.destroy(); fft.destroy(); },
     get dispatchesPerStep() { return prodList().length; },

@@ -84,6 +84,10 @@ const tauradVal      = document.getElementById('taurad-val');
 const taudragSlider  = document.getElementById('taudrag-slider');
 const taudragVal     = document.getElementById('taudrag-val');
 const coupleCheck    = document.getElementById('couple-check');
+const diurnalCheck   = document.getElementById('diurnal-check');
+const daylenSlider   = document.getElementById('daylen-slider');
+const daylenVal      = document.getElementById('daylen-val');
+const sunnowVal      = document.getElementById('sunnow-val');
 
 const presetSelect = document.getElementById('preset-select');
 const presetLabel  = document.getElementById('preset-label');
@@ -436,6 +440,9 @@ function syncForcingUI(sim) {
   taudragSlider.value = Number.isFinite(f.tauDrag) ? f.tauDrag : TAU_DRAG_OFF;
   taudragVal.textContent = Number.isFinite(f.tauDrag) ? fmtDays(f.tauDrag) : 'off';
   coupleCheck.checked = sim.coupleMoisture;
+  diurnalCheck.checked = f.diurnal;
+  daylenSlider.value = f.dayLength;    daylenVal.textContent = String(Math.round(f.dayLength));
+  sunnowVal.textContent = String(Math.round(sim.subsolarLonNow));
   applyHiddenControls(sim);
 }
 
@@ -447,6 +454,9 @@ function setForcingUI(sim, o) {
   if (o.DeltaH !== undefined) sim.setDeltaH(o.DeltaH);
   if (o.tauRad !== undefined) sim.setTauRad(o.tauRad);
   if (o.tauDrag !== undefined) sim.setTauDrag(o.tauDrag);
+  if (o.dayLength !== undefined) sim.setDayLength(o.dayLength);
+  if (o.diurnal !== undefined) sim.setDiurnal(o.diurnal);
+  else if (o.enabled !== undefined || o.mode !== undefined) sim.setDiurnal(false); // a preset states its own diurnal setting; the default is a static sun
   if (o.couple !== undefined) sim.setCoupleMoisture(o.couple);
   if (o.enabled !== undefined) sim.setForcingEnabled(o.enabled);
   syncForcingUI(sim);
@@ -720,6 +730,10 @@ async function main() {
     sim.setTauDrag(off ? Infinity : v); taudragVal.textContent = off ? 'off' : fmtDays(v);
   });
   coupleCheck.addEventListener('change', () => sim.setCoupleMoisture(coupleCheck.checked));
+  diurnalCheck.addEventListener('change', () => { sim.setDiurnal(diurnalCheck.checked); syncForcingUI(sim); });
+  daylenSlider.addEventListener('input', () => {
+    const v = parseFloat(daylenSlider.value); sim.setDayLength(v); daylenVal.textContent = String(Math.round(v));
+  });
 
   presetSelect.addEventListener('change', () => { if (presetSelect.value !== CUSTOM_ID) applyPreset(sim, presetSelect.value); });
   // user edits of any preset-settable control (sliders, selects, checkboxes, layer buttons) -> "(custom)"
@@ -866,6 +880,7 @@ async function main() {
       const c = sim.camera;
       extra += ` | view ${c.lon.toFixed(0)}°E ${c.lat.toFixed(0)}°N ×${(1 / (c.dist - 1)).toFixed(1)}${c.roll ? ` tilt ${c.roll.toFixed(0)}°` : ''}`;
     }
+    if (sim.diurnalActive) sunnowVal.textContent = String(Math.round(sim.subsolarLonNow) % 360); // moving sun readout (T13b)
     status.textContent = `${gpuLabel} | ${sim.nx}×${sim.ny}${extra} | t = ${tText}`;
     requestAnimationFrame(loop);
   }

@@ -87,7 +87,8 @@ const gainOf = (tc, mode) => { const v = DEFAULT_GAIN[tc] ?? 5; return typeof v 
 //   gain         explicit display gain (else defaultGainFor(display))
 //   terrain      true/false: terrain overlay on/off (default: on iff the case has topography)
 //   forcing      radiative forcing settings { enabled, mode, declination (deg), subsolarLon (deg), DeltaH (m), tauRad,
-//                tauDrag (days; Infinity = off), couple } applied after the depth (T13c); presets without it switch forcing off
+//                tauDrag (days; Infinity = off), couple, diurnal (bool), dayLength (hours) } applied after the depth (T13c, T13b);
+//                presets without it switch forcing off; a forcing preset without `diurnal` has a static sun
 //   restoreDefaults  call geometry.restoreDefaults() first (per-case depths back to CASE_DEPTH)
 // Numbers behind the choices: tests/sphere-demos.test.mjs (T11a report).
 const SPEED = 'speed-slider';
@@ -144,6 +145,18 @@ const PRESETS = [
     forcing: { enabled: true, mode: 'point-sun', declination: 0, subsolarLon: 180, DeltaH: 600,
                tauRad: 1, tauDrag: 5, couple: false },
     view: 'globe', camera: { lon: 180, lat: 10, distance: 3.2 } },
+  { id: 'diurnal-cycle', label: 'diurnal cycle (moving sun, 24 h day)',
+    description: 'A point sun circles a shallow (1000 m), quickly relaxing planet once per 24 h day, moving WEST like the real sun (map, height anomaly: bright = warm = deep; the yellow dot is the subsolar point). The warm patch travels with it: a narrow tongue under the sun and a broader double lobe trailing to the east behind it, swinging by only about +-45 m on the equator (~190 m peak to peak over the globe). That is set by the relaxation time: within a day the layer manages only 1/sqrt(1 + (2 pi tau_rad/day)^2) = 16% of the equilibrium contrast at tau_rad 1 day (with the default 10-day tau_rad it would be ~8 m, invisible: shorten tau_rad to see more). At speed 1 a model day takes ~2.4 s at 60 fps (0.4 model days per second), so the patch laps the map every 2.4 s: pause or stay at speed 1 to follow it. Compare with slow-day.',
+    testCase: 'rest', omega: 1, depth: 1000, values: { [SPEED]: 1 }, display: 0, gain: 40, moisture: false, terrain: false,
+    forcing: { enabled: true, mode: 'point-sun', declination: 0, subsolarLon: 180, DeltaH: 600, tauRad: 1, tauDrag: 5, couple: false,
+               diurnal: true, dayLength: 24 },
+    view: 'map', camera: { lon: 180, lat: 10, distance: 3.2 } },
+  { id: 'slow-day', label: 'slow day (10-day diurnal cycle)',
+    description: 'The same planet with a 10-day solar day (the sun laps the planet westward in 10 model days), so the layer has time to respond: a pair of warm lobes, one either side of the equator, sits right under the sun and travels with it, swinging by about +-140 m (3x the 24 h preset), while the wind (try wind speed) streams along the equator in a long band trailing to the east behind the sun. At speed 4 one lap takes ~6 s (1.7 model days per second). Compare with the 24 h diurnal-cycle preset.',
+    testCase: 'rest', omega: 1, depth: 1000, values: { [SPEED]: 4 }, display: 0, gain: 12, moisture: false, terrain: false,
+    forcing: { enabled: true, mode: 'point-sun', declination: 0, subsolarLon: 180, DeltaH: 600, tauRad: 1, tauDrag: 5, couple: false,
+               diurnal: true, dayLength: 240 },
+    view: 'map', camera: { lon: 180, lat: 10, distance: 3.2 } },
   { id: 'sun-moisture', label: 'sun-driven moisture (coupled)',
     description: 'Equinox forcing with moisture whose saturation follows the forced temperature (coupling on): air over the warm equatorial belt holds more water, so evaporation and rain concentrate there while the cooler high latitudes stay dry. Tracer q fills in over ~10 model days and follows the warm belt as the height field spins up (~30 days); try the season slider to shift the belt.',
     testCase: 'rest', omega: 1, depth: 5000, values: { [SPEED]: 4 }, display: 6, moisture: true, terrain: false,

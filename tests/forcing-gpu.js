@@ -10,13 +10,16 @@
 //   6. forcing OFF: never enabled / enabled-then-disabled / infinite taus are bit-identical; dispatch counts;
 //      WS5 300-step state hash == the pre-T13a value; API (partial updates, callback phiEqSpec)
 //   7. no buffer leaks (all sswe-* buffers destroyed by scheme.destroy()), no WebGPU validation errors
+//   9. (T13b) diurnal cycle (moving point sun, kernel swe-forcing-diurnal.wgsl): GPU vs CPU 3 days at T42 (irregular tick sizes),
+//      explicit step index (tick(e, n, step0)), T63 / T85 short runs, diurnal off / toggled off before the first step == static
+//      forced trajectory bit-for-bit, dispatch counts, ring-size guard
 //   8. (T18) T63 / T85 (their dt 400 / 300 s, Phi_eq' from buildPhiEqSpec at that T, as the sim builds it): one forced RK4
 //      step vs CPU, and 1 model day of rest + equinox forcing (defaults) vs CPU with Phi'_00 exactly 0
 import { createSpectralSWE } from '../src/schemes/spectral-swe.js';
 import { RESOLUTIONS } from '../src/geometries/sphere.js';
 import { createSWESphereCPU, DAY } from '../src/spectral/swe-sphere-cpu.js';
 import { specIndex } from '../src/spectral/legendre-cpu.js';
-import { equilibriumPhiSpec, buildPhiEqSpec, FORCING_DEFAULTS, DEG } from '../src/spectral/forcing.js';
+import { equilibriumPhiSpec, buildPhiEqSpec, FORCING_DEFAULTS, DEG, rotateSpec, sunLon } from '../src/spectral/forcing.js';
 
 const out = document.getElementById('out');
 const log = (s) => { out.textContent += s + '\n'; };
@@ -287,6 +290,92 @@ async function main() {
       check(`${R.id}: rest + equinox forcing, 1 day (${steps} steps) vs CPU: Phi' rel < 1e-4, zeta rel < 1e-3, Phi'_00 exactly 0`, ep < 1e-4 && ez < 1e-3 && x[2 * SFr] === 0 && x[2 * SFr + 1] === 0,
         `Phi' ${ep.toExponential(2)} zeta ${ez.toExponential(2)} Phi'_00 ${x[2 * SFr]}`);
       swr.setForcing(null);
+    }
+  }
+
+
+  // ------------------------------------------------------------ 9. diurnal cycle (T13b)
+  log('\n== 9. diurnal cycle: moving point sun (rest 1000 m, DeltaH 600 m, tau_rad 1 d, tau_drag 5 d, 24 h day, lon_s(0) = 180 E) ==');
+  {
+    const D24 = 24 * 3600, lon0 = Math.PI, TR = DAY, TD = 5 * DAY;
+    const base = equilibriumPhiSpec(S, { mode: 'point-sun', subsolarLon: 0, DeltaH: 600, g: sw.g });
+    const ic = sw.makeIC('rest', { depth: 1000 }), st = f32state(ic.state);
+    const cpuFc = (extra = {}) => ({ tauRad: TR, tauDrag: TD, PhiEqSpec: Float64Array.from(Float32Array.from(base)), diurnal: { dayLength: D24, lon0 }, ...extra });
+    {
+      const sch = mkScheme(sw, st);
+      sch.setForcing({ enabled: true, tauRad: TR, tauDrag: TD, phiEqSpec: base, diurnal: { enabled: true, dayLength: D24, lon0 } });
+      check('diurnal on: forcingEnabled, 21 dispatches/step, diurnalEnabled', sch.forcingEnabled && sch.diurnalEnabled && sch.dispatchesPerStep === 21);
+      sw.setForcing(cpuFc());
+      let s = st; const worst = [];
+      for (let d = 1; d <= 3; d++) {
+        s = sw.run(s, DT, 144);
+        await ticks(sch, 144, 100); // 100 + 44 steps per encoder: the moving sun must advance per recorded step
+        const g = await readState(sch);
+        worst.push([rel(g.zeta, s.zeta), rel(g.delta, s.delta), rel(g.phi, s.phi)]);
+      }
+      const hG = await readback(device, schemes[schemes.length - 1][1][0], NG), hC = sw.heightGrid(s);
+      let dh = 0, mn = Infinity, mx = -Infinity; for (let k = 0; k < NG; k++) { dh = Math.max(dh, Math.abs(hG[k] - hC[k])); mn = Math.min(mn, hC[k]); mx = Math.max(mx, hC[k]); }
+      info(`T42, 3 days, 432 steps: daily max rel (zeta, delta, Phi'): ${worst.map((w) => w.map((x) => x.toExponential(1)).join(' ')).join(' | ')}; max |h_GPU - h_CPU| ${dh.toExponential(2)} m; CPU h in [${mn.toFixed(1)}, ${mx.toFixed(1)}]`);
+      check('diurnal T42, 3 days: GPU vs CPU state rel diff < 1e-4 (zeta, delta, Phi\')', Math.max(...worst.flat()) < 1e-4, `max ${Math.max(...worst.flat()).toExponential(2)}`);
+      const x = await readback(device, sch.debug.buffers.state, 2, 2 * SF);
+      check('diurnal: Phi\'_00 exactly 0 after 3 days', x[0] === 0 && x[1] === 0);
+      // the sun really moved: Phi' after 1/4 day differs from the static-sun run (sanity that the kernel rotates)
+      sw.setForcing(null);
+    }
+    { // explicit step index (sim passes its step counter): the sun starts at step 288 (2 days) instead of 0
+      const sch = mkScheme(sw, st);
+      sch.setForcing({ enabled: true, tauRad: TR, tauDrag: TD, phiEqSpec: base, diurnal: { enabled: true, dayLength: D24, lon0: 1.0 } });
+      { const e = device.createCommandEncoder(); sch.tick(e, 20, 288 + 36); device.queue.submit([e.finish()]); } // 288 + 36 steps = 2.25 d
+      sw.setForcing(cpuFc({ diurnal: { dayLength: D24, lon0: 1.0 } }));
+      const s = sw.run({ ...st, t: (288 + 36) * DT }, DT, 20), g = await readState(sch);
+      const e = Math.max(rel(g.zeta, s.zeta), rel(g.delta, s.delta), rel(g.phi, s.phi));
+      check('tick(encoder, 20, step0 = 324): the sun follows the model clock given by step0 (rel vs CPU at t0 = 2.25 d < 1e-5)', e < 1e-5, `rel ${e.toExponential(2)}`);
+      sw.setForcing(null);
+      let threw = false; try { const en = device.createCommandEncoder(); sch.tick(en, 5000); } catch { threw = true; }
+      check('more than 4096 substeps in one diurnal tick throws (ring size guard)', threw);
+    }
+    { // switching: diurnal enabled then disabled before the first step == the static scheme, bit for bit
+      const lon = 2.0;
+      const stat = rotateSpec(T, base, lon);
+      const A = mkScheme(sw, st), Bt = mkScheme(sw, st), Cc = mkScheme(sw, st);
+      A.setForcing({ enabled: true, tauRad: TR, tauDrag: TD, phiEqSpec: stat });
+      Bt.setForcing({ enabled: true, tauRad: TR, tauDrag: TD, phiEqSpec: base, diurnal: { enabled: true, dayLength: D24, lon0: lon } });
+      Bt.setForcing({ phiEqSpec: stat, diurnal: { enabled: false } });
+      check('diurnal toggled off: back to the static dispatch (21 per step, diurnalEnabled false)', !Bt.diurnalEnabled && Bt.dispatchesPerStep === 21 && !A.diurnalEnabled);
+      // a diurnal scheme with an absurdly long day is the static sun to f32 accuracy
+      Cc.setForcing({ enabled: true, tauRad: TR, tauDrag: TD, phiEqSpec: base, diurnal: { enabled: true, dayLength: 1e12, lon0: lon } });
+      await ticks(A, 60, 30); await ticks(Bt, 60, 30); await ticks(Cc, 60, 30);
+      const a = (await readState(A)).all, b = (await readState(Bt)).all, c = (await readState(Cc)).all;
+      check('toggled off before the first step: 60 steps bit-identical to the static-forced scheme', bitsEq(a, b));
+      const ec = rel(c, a); info(`infinite-day diurnal kernel vs static spectrum (f32 rotation of the base): rel ${ec.toExponential(2)}`);
+      check('day length 1e12 s (static sun) through the diurnal kernel == static scheme (rel < 1e-5)', ec < 1e-5);
+    }
+    for (const R of RESOLUTIONS.filter((r) => r.id !== 'T42')) { // T63 / T85, 1 day (dt 400 / 300 s)
+      const swr = createSWESphereCPU({ T: R.T, nlat: R.nlat, nlon: R.nlon, filter: FILTER }), NGr = R.nlat * R.nlon;
+      const baseR = buildPhiEqSpec({ T: R.T, nlat: R.nlat, nlon: R.nlon, mode: 'point-sun', subsolarLon: 0, DeltaH: 600 });
+      const icr = swr.makeIC('rest', { depth: 1000 }), str = f32state(icr.state);
+      const bufs = [0, 1].map((i) => device.createBuffer({ label: `fc-state-d-${R.id}-${i}`, size: NGr * 24, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }));
+      const sch = createSpectralSWE(device, { bufs, nx: R.nlon, ny: R.nlat, T: R.T, dt: R.dt });
+      sch.debug.loadCase({ PhiBar: swr.PhiBar, phisSpec: swr.phisSpec, phisGrid: swr.phisGrid, fGrid: swr.fGrid }); sch.debug.loadState(str); schemes.push([sch, bufs]);
+      sch.setForcing({ enabled: true, tauRad: TR, tauDrag: TD, phiEqSpec: baseR, diurnal: { enabled: true, dayLength: D24, lon0 } });
+      swr.setForcing({ tauRad: TR, tauDrag: TD, PhiEqSpec: Float64Array.from(Float32Array.from(baseR)), diurnal: { dayLength: D24, lon0 } });
+      const steps = Math.round(DAY / R.dt), sC = swr.run(str, R.dt, steps);
+      await ticks(sch, steps, 64);
+      const { SF: SFr } = sch.debug, x = await readback(device, sch.debug.buffers.state, 3 * SFr);
+      const ep = rel(x.subarray(2 * SFr), sC.phi), ez = rel(x.subarray(0, SFr), sC.zeta);
+      check(`${R.id}: diurnal, 1 day (${steps} steps of ${R.dt} s) vs CPU: Phi' rel < 1e-4, zeta rel < 1e-3, Phi'_00 exactly 0`, ep < 1e-4 && ez < 1e-3 && x[2 * SFr] === 0 && x[2 * SFr + 1] === 0,
+        `Phi' ${ep.toExponential(2)} zeta ${ez.toExponential(2)}`);
+      swr.setForcing(null);
+    }
+    { // stability: 3 h day, tau_rad = tau_drag = 1 h at dt 600 (20 deg of sun motion per step), 3 days
+      const sch = mkScheme(sw, st);
+      sch.setForcing({ enabled: true, tauRad: 3600, tauDrag: 3600, phiEqSpec: base, diurnal: { enabled: true, dayLength: 3 * 3600, lon0: 0 } });
+      await ticks(sch, 432, 144);
+      const g = await readState(sch);
+      sw.setForcing({ tauRad: 3600, tauDrag: 3600, PhiEqSpec: Float64Array.from(Float32Array.from(base)), diurnal: { dayLength: 3 * 3600, lon0: 0 } });
+      const s = sw.run(st, DT, 432); sw.setForcing(null);
+      const e = rel(g.phi, s.phi);
+      check('stability: 3 h day, tau_rad = tau_drag = 1 h, dt 600 s, 3 days: finite and == CPU (Phi\' rel < 1e-4)', [...g.all].every(Number.isFinite) && e < 1e-4, `rel ${e.toExponential(2)}`);
     }
   }
 

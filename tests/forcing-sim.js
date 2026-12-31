@@ -6,6 +6,9 @@
 //   3. DeltaH <= 0.6 x mean depth: clamped by test-case / depth changes and by setDeltaH, the hook fires
 //   4. moisture coupling: couplingActive logic (needs forcing + moisture + switch), coupled q differs from static,
 //      switched off again == never coupled (bit-identical), q stays finite and >= 0
+//   6. (T13b) diurnal cycle at sim level: defaults, only active in point-sun, toggled off before the first step == static run
+//      (bit-identical), sun longitude == f64 formula at any resolution (dt 600 / 400), reset returns the sun, day-length re-anchoring
+//      (no jump), settings survive setResolution / geometry round trip / scheme rebuild, moisture coupling follows the moving sun
 //   5. 26 geometry / scheme switches with forcing and coupling on: no buffer leak, no validation errors
 import { createSimulation } from '../src/sim.js';
 import { FORCING_DEFAULTS } from '../src/spectral/forcing.js';
@@ -139,6 +142,85 @@ async function main() {
   check('coupled q differs from static q, finite and >= 0', c1.hq !== c0.hq && finite(c1.q) && Math.min(...c1.q) >= 0, `max |dq| ${Math.max(...c1.q.map((x, k) => Math.abs(x - c0.q[k]))).toExponential(2)}`);
   check('coupling toggled on then off before running: bit-identical to never coupled (state + q)', c2.hq === c0.hq && c2.hs === c0.hs);
   check('coupling does not change the dynamics (state identical with and without)', c1.hs === c0.hs);
+
+  log(`hashes (bit-exactness reference, recorded before / after T13b): unforced rest ${B.hs}, forced point-sun ${FS.hs}, coupled-static ${c1.hs}`);
+
+  // ---- 6. diurnal cycle (T13b)
+  log('\n== 6. diurnal cycle ==');
+  const wrap = (x) => ((x % 360) + 360) % 360, adiff = (a, b) => { const d = Math.abs(wrap(a) - wrap(b)); return Math.min(d, 360 - d); };
+  const sunAt = (lon0, steps, dt, hours) => wrap(lon0 - 360 * (steps * dt) / (hours * 3600));
+  {
+    const f = base.forcing;
+    check('defaults: diurnal off, day length 24 h, not active', f.diurnal === false && f.dayLength === 24 && !base.diurnalActive);
+    const Z = mk(); rest(Z); Z.setForcingEnabled(true); Z.setDiurnal(true);
+    check('zonal-mean mode: diurnal flag kept but inactive, diurnal controls hidden', Z.forcing.diurnal && !Z.diurnalActive && ['diurnal-check', 'daylen-slider'].every(id => Z.hiddenControls.includes(id)));
+    Z.setForcingMode('point-sun');
+    check('point-sun mode: diurnal active, checkbox shown, day-length slider shown', Z.diurnalActive && !Z.hiddenControls.includes('diurnal-check') && !Z.hiddenControls.includes('daylen-slider'));
+    Z.setDiurnal(false);
+    check('diurnal off: day-length slider hidden, checkbox shown', Z.hiddenControls.includes('daylen-slider') && !Z.hiddenControls.includes('diurnal-check'));
+    const flat = mk(); flat.setGeometry('flat');
+    check('flat hides the diurnal controls', ['diurnal-check', 'daylen-slider'].every(id => flat.hiddenControls.includes(id)));
+  }
+  const dcfg = (s, o = {}) => { s.setForcingMode('point-sun'); s.setSubsolarLon(90); s.setDeclination(0); s.setDeltaH(600); s.setTauRad(1); s.setTauDrag(5); s.setForcingEnabled(true); if (o.diurnal !== false) s.setDiurnal(true); if (o.day) s.setDayLength(o.day); };
+  const scfg = (s) => { s.setGeometryParam('H-slider', 1000); s.reset(); };
+  const P = mk(); rest(P); scfg(P); dcfg(P, { diurnal: false }); await run(P, N); const PS = await snap(P); // static point sun
+  const Q = mk(); rest(Q); scfg(Q); dcfg(Q, { diurnal: false }); Q.setDiurnal(true); Q.setDiurnal(false); await run(Q, N); const QS = await snap(Q);
+  check('diurnal switched on and off before the first step: bit-identical to the static point-sun run', QS.hs === PS.hs && finite(PS.st));
+  const D = mk(); rest(D); scfg(D); dcfg(D); await run(D, N); const DS = await snap(D);
+  check('diurnal run: finite, differs from the static point sun', finite(DS.st) && DS.hs !== PS.hs, `h range ${Math.min(...DS.st.subarray(0, NG)).toFixed(1)}..${Math.max(...DS.st.subarray(0, NG)).toFixed(1)}`);
+  check(`sun longitude after ${N} steps of 600 s (24 h day, 90 E at t = 0): ${sunAt(90, N, 600, 24).toFixed(2)} == readout`, adiff(D.subsolarLonNow, sunAt(90, N, 600, 24)) < 1e-9, `${D.subsolarLonNow}`);
+  D.reset();
+  check('reset: sun back at the slider longitude (90), step 0', adiff(D.subsolarLonNow, 90) < 1e-12 && D.step === 0 && D.forcing.diurnal);
+  await run(D, N); const DR = await snap(D);
+  check('reset then run: same trajectory as the first diurnal run (bit-identical)', DR.hs === DS.hs);
+  { // day length change re-anchors: no jump of the sun, new rate afterwards
+    const E = mk(); rest(E); scfg(E); dcfg(E); await run(E, 60);
+    const before = E.subsolarLonNow; E.setDayLength(48);
+    check('day length 24 -> 48 mid-run: the sun does not jump', adiff(E.subsolarLonNow, before) < 1e-9, `before ${before.toFixed(4)} after ${E.subsolarLonNow.toFixed(4)}`);
+    await run(E, 120);
+    check('... and then moves at the new rate (120 steps = 150 deg in a 48 h day)', adiff(E.subsolarLonNow, before - 150) < 1e-8, `${E.subsolarLonNow.toFixed(4)} vs ${wrap(before - 150).toFixed(4)}`);
+    E.setSubsolarLon(10);
+    check('moving the sun longitude slider mid-run puts the sun there at once and it keeps moving', adiff(E.subsolarLonNow, 10) < 1e-9);
+    await run(E, 30);
+    check('... 30 steps later it is 10 - 37.5 deg (48 h day)', adiff(E.subsolarLonNow, 10 - 37.5) < 1e-8);
+  }
+  { // scheme rebuild mid-run keeps the model clock (the new scheme's own counter restarts)
+    const S2 = mk(); rest(S2); scfg(S2); dcfg(S2); await run(S2, 60); S2.setScheme('spectral-swe'); await run(S2, 60); const s2 = await snap(S2);
+    check('scheme rebuild mid-run: moving sun continues on the model clock (close to the unswitched diurnal run)', adiff(S2.subsolarLonNow, sunAt(90, N, 600, 24)) < 1e-9 && relDiff(s2.st.subarray(0, NG), DS.st.subarray(0, NG)) < 1e-3,
+      `rel diff ${relDiff(s2.st.subarray(0, NG), DS.st.subarray(0, NG)).toExponential(2)}`);
+  }
+  { // resolution switch: settings kept, sun reset to the slider at t = 0, formula uses the new dt (400 s)
+    const R = mk(); rest(R); scfg(R); dcfg(R, { day: 12 }); await run(R, 30);
+    const saved2 = JSON.stringify(R.forcing);
+    R.setResolution('T63');
+    check('setResolution(T63): diurnal settings kept (same forcing state), step 0, sun at the slider longitude', JSON.stringify(R.forcing) === saved2 && R.step === 0 && adiff(R.subsolarLonNow, 90) < 1e-12 && R.diurnalActive && R.geometry.dt === 400);
+    const NG63 = R.nx * R.ny; // run 60 steps of 400 s = 24000 s
+    for (let k = 0; k < 2; k++) { const e = device.createCommandEncoder(); R.tick(e, 30); device.queue.submit([e.finish()]); }
+    await device.queue.onSubmittedWorkDone();
+    const st63 = await readback(device, latest[`state-${R.readBuf}`], NG63 * 3 * 4);
+    check('T63 after 60 steps of 400 s: sun at 90 - 360 x 24000 / 43200 = 250 E (model time, not step count) and the run is finite', adiff(R.subsolarLonNow, sunAt(90, 60, 400, 12)) < 1e-9 && adiff(R.subsolarLonNow, 250) < 1e-9 && finite(st63), `${R.subsolarLonNow}`);
+    R.setResolution('T42'); R.setGeometry('flat'); R.setGeometry('sphere');
+    check('T63 -> T42 -> flat -> sphere: diurnal settings intact', JSON.stringify({ ...R.forcing }) === saved2 && R.forcingEnabled);
+  }
+  { // moisture coupling follows the moving sun: coupled q differs and tracks the sun-driven h
+    const Mc = mk(); rest(Mc); scfg(Mc); dcfg(Mc); Mc.setCoupleMoisture(true); await run(Mc, 150); const McS = await snap(Mc);
+    const Mn = mk(); rest(Mn); scfg(Mn); dcfg(Mn); await run(Mn, 150); const MnS = await snap(Mn);
+    check('diurnal + moisture coupling: q finite >= 0, differs from the static-q run, same dynamics', finite(McS.q) && Math.min(...McS.q) >= 0 && McS.hq !== MnS.hq && McS.hs === MnS.hs);
+  }
+  { // 26 switches with diurnal on: no leaks
+    const L2 = mk(); rest(L2); scfg(L2); dcfg(L2); await run(L2, 10);
+    const cyc = async (i) => {
+      L2.setGeometry(i % 2 ? 'sphere' : 'flat'); if (L2.geometry.id === 'sphere') rest(L2); await run(L2, 5);
+      if (L2.geometry.id === 'sphere') { L2.setScheme('spectral-swe'); L2.setDiurnal(false); L2.setDiurnal(true); L2.setDayLength(6 + i); await run(L2, 5); }
+    };
+    for (let i = 0; i < 4; i++) await cyc(i);
+    const before2 = live.size;
+    for (let i = 4; i < 30; i++) await cyc(i);
+    for (const r of ['T63', 'T85', 'T42', 'T63']) { L2.setResolution(r); await run(L2, 3); }
+    L2.setResolution('T42'); await run(L2, 3);
+    await device.queue.onSubmittedWorkDone();
+    check(`26 geometry switches + 5 resolution switches with the diurnal cycle on: live buffers ${live.size} vs ${before2}`, live.size === before2);
+  }
 
   // ---- 5. leaks over 25 switches
   const L = mk(); rest(L); cfg(L); L.setCoupleMoisture(true);
