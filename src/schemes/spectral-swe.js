@@ -53,6 +53,11 @@
 //   Each recorded step writes its table into a ring of 4096 slots (queue.writeBuffer at record time) that the kernel reads
 //   with a dynamic offset: any number of substeps per encoder (<= 4096) is exact. Diurnal off = the static kernel and
 //   the unchanged step lists (bit-identical to before T13b).
+// addPhiSpec(spec) (T20 click-to-perturb; docs/SPEC-T20-perturb.md): Phi' += spec (spectral, m^2/s^2, triangular interleaved
+//   layout, length debug.SF, f64 or f32) between two steps, the (0,0) coefficient skipped (mass untouched); then the state is
+//   re-synthesised and the output grid rewritten, so the next frame / the next step see it. Own lazily compiled module
+//   (swe-perturb.wgsl) and buffer, own command buffer on device.queue (queue order: after every earlier tick, before the next).
+//   Never called = nothing is created and nothing changes in the step lists (bit-identical).
 // setCur(1): ignored (there is no second buffer; sim.setScheme passes the previous scheme's readBuf,
 //   which is always 0 on the sphere).
 //
@@ -75,6 +80,7 @@
 
 import sweWGSL from '../spectral/swe-sphere.wgsl?raw';
 import forcingWGSL from '../spectral/swe-forcing.wgsl?raw';
+import perturbWGSL from '../spectral/swe-perturb.wgsl?raw';
 import forcingDiurnalWGSL from '../spectral/swe-forcing-diurnal.wgsl?raw';
 import { sunLon, rotationTable } from '../spectral/forcing.js';
 import { createFFT } from '../spectral/fft.js';
@@ -145,6 +151,7 @@ export function createSpectralSWE(device, ctx) {
   // radiative forcing (T13a): settings, lazily created buffer [Phi_eq' (SF) | kr, kd, 0, 0] and dispatch
   const forcing = { enabled: false, tauRad: Infinity, tauDrag: Infinity, diurnal: { enabled: false, dayLength: 86400, lon0: 0 } };
   let forcK = { kRad: 0, kDrag: 0 }, forcBuf = null, forcDisp = null;
+  let perturbBuf = null, perturbDisp = null; // click-to-perturb (T20), created on the first addPhiSpec
   // diurnal cycle (T13b): ring of per-step rotation tables + the dispatch reading the slot at `diurnalOffset`
   const RING = 4096, ROT_STRIDE = Math.ceil(2 * (T + 1) / 64) * 64; // floats per slot, 256-byte aligned
   let rotBuf = null, diurnalDisp = null, diurnalOffset = 0, ringPos = 0, stepCount = 0;
@@ -353,6 +360,20 @@ export function createSpectralSWE(device, ctx) {
       pass.end();
     },
     get readBuf() { return 0; },
+    addPhiSpec(spec) {
+      if (spec.length !== SF) throw new Error(`addPhiSpec: spectrum length ${spec.length} != ${SF}`);
+      if (!perturbDisp) {
+        perturbBuf = mkBuf('perturb', SF);
+        const pm = device.createShaderModule({ label: 'swe-perturb', code: `const TRUNC: u32 = ${T}u;\n` + perturbWGSL });
+        const pp = device.createComputePipeline({ label: 'add_phi', layout: 'auto', compute: { module: pm, entryPoint: 'add_phi' } });
+        perturbDisp = disp(pp, { 0: B.state, 1: perturbBuf }, ...specWG);
+      }
+      const p32 = Float32Array.from(spec); p32[0] = 0; p32[1] = 0;
+      device.queue.writeBuffer(perturbBuf, 0, p32);
+      const enc = device.createCommandEncoder({ label: 'sswe-perturb' });
+      encodeList(enc, [perturbDisp, D.invS, D.fftI, D.out], 'sswe-perturb');
+      device.queue.submit([enc.finish()]);
+    },
     // Latent heating (see header). Takes effect from the next recorded step.
     setLambda(v) {
       lambda = v;

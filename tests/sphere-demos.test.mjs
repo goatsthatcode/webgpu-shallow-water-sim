@@ -10,7 +10,10 @@ import {
   makeSphereIC, galewskyHeightIntegral, sphereSHT, rhAngularSpeed, kelvinRadius, RH, CASE_DEPTH, KELVIN,
 } from '../src/geometries/sphere-ic.js';
 
+import { startPrecip, checkPrecip } from './precip-demos.mjs';
+
 const QUICK = process.argv.includes('--quick');
+const precipRuns = startPrecip(QUICK); // T15: precipitation preset scenarios run in child processes while this file runs
 const T = 42, nlat = 64, nlon = 128, ng = nlat * nlon, DT = 600;
 const FILTER = { K: 1 / (3 * 3600), p: 4 }; // = SPECTRAL_SWE_DEFAULTS.filter (GPU scheme)
 const { a, g, Omega } = EARTH;
@@ -263,6 +266,10 @@ function adjust(sigma, depth, omegaScale = 1) {
     check('adjustment: Omega = 0 (sigma 0.2, 500 m) keeps ~nothing (peak < 5 %)', r0.peakFrac, Math.abs(r0.peakFrac) < 0.05);
   }
 }
+
+// ======================================================================= 6. Precipitation presets (T15)
+console.log('== 6. precipitation presets (T15): measured claims of mountain-rain, rain-belt-solstice, sun-chasing-rain, jet-rain ==');
+checkPrecip(await precipRuns, QUICK, check, info);
 
 console.log(`\n${failed ? `FAILED (${failed})` : 'ALL PASS'}  (${((performance.now() - t00) / 1000).toFixed(1)} s${QUICK ? ', --quick' : ''})`);
 process.exit(failed ? 1 : 0);

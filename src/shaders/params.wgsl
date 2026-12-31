@@ -7,7 +7,7 @@
 //   [8]  A_eq f32      [9]  tau f32      [10] beta f32    [11] gain f32 (render)
 //   [12] mode u32 (render)  [13] H2 f32  [14] g_prime f32 [15] layerMode u32
 //   [16] q_sat f32 (render)  [17] h_ref f32 (sphere render)  [18] lambda f32 (latent heating)
-//   [19] reserved
+//   [19] palette u32 (render; 0 = default, see src/palettes.js)
 struct Params {
   width:     u32,  // [0]
   height:    u32,  // [1]
@@ -28,6 +28,6 @@ struct Params {
   q_sat:     f32,  // [16] tracer saturation threshold (render normalisation)
   h_ref:     f32,  // [17] sphere render: reference depth in m (area-mean h of the IC); unused elsewhere
   lambda:    f32,  // [18] latent heating (T8d): dh1/dt += lambda (P - mean P) in LF/RK4; 0 = off
-  _pad2:     u32,  // [19]
+  palette:   u32,  // [19] render colour palette index (src/palettes.js); 0 = the original map
 }
 

@@ -42,7 +42,7 @@ check('bump: f = 2 Omega sin(phi) (row 63 ~ north)', Math.abs(blk(5)[63 * nlon] 
 const { mu, w } = gaussLegendre(nlat);
 const areaMean = (x) => { let m = 0; for (let j = 0; j < nlat; j++) for (let i = 0; i < nlon; i++) m += w[j] * x[j * nlon + i] / nlon; return m; };
 const fStd = (sc = 1) => { const f = new Float32Array(ng); for (let j = 0; j < nlat; j++) f.fill(2 * EARTH.Omega * sc * mu[j], j * nlon, (j + 1) * nlon); return f; };
-check('TEST_CASES lists 9 cases (4 old + 4 demos + rest)', Math.abs(TEST_CASES.length - 9), 0);
+check('TEST_CASES lists 10 cases (4 old + 4 demos + rest + manual)', Math.abs(TEST_CASES.length - 10), 0);
 { // 'rest' (T13c): uniform depth CASE_DEPTH.rest (or the depth option), no flow, no terrain, f = 2 Omega sin(phi)
   const ic = makeSphereIC('rest', { nlat, nlon }), blk = (k) => ic.data.subarray(k * ng, (k + 1) * ng);
   const f = fStd(1);

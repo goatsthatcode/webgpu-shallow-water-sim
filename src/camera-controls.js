@@ -1,6 +1,8 @@
 // Pointer / wheel / touch controls for the globe camera (src/camera.js). DOM only.
 //   one pointer drag = rotate (with release inertia), wheel = zoom, two-finger pinch = zoom,
 //   shift + horizontal drag = tilt (roll), double-click / double-tap = reset the camera (also clears the tilt).
+// A click (press and release within a few px and 300 ms) is left to src/perturb-controls.js (click-to-perturb, T20); it does
+// not affect the camera (no drag happens: radPerPixel motion is zero without pointermove), except that two of them reset the view.
 // `isActive()` gates everything (the controls are installed once on the canvas but only act in a
 // camera view); `onChange()` is called whenever the view changed (the page redraws when paused).
 export function attachCameraControls(canvas, camera, { isActive, onChange }) {
@@ -13,7 +15,7 @@ export function attachCameraControls(canvas, camera, { isActive, onChange }) {
 
   canvas.addEventListener('pointerdown', (e) => {
     if (!isActive()) return;
-    canvas.setPointerCapture(e.pointerId);
+    try { canvas.setPointerCapture(e.pointerId); } catch { /* stale / synthetic pointer id (tests): the drag still works without capture */ }
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pts.size === 1) { camera.startDrag(); moved = 0; downT = lastT = e.timeStamp; }
     else if (pts.size === 2) { pinchDist = spread(); moved = 1e9; }

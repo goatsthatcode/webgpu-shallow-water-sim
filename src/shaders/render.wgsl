@@ -43,13 +43,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> VertOut {
   return out;
 }
 
-fn colormap(t: f32) -> vec3f {
-  let trough = vec3f(0.08, 0.02, 0.35);
-  let base   = vec3f(0.03, 0.18, 0.42);
-  let crest  = vec3f(0.72, 0.96, 0.98);
-  if (t < 0.0) { return mix(base, trough, clamp(-t, 0.0, 1.0)); }
-  return mix(base, crest, clamp(t, 0.0, 1.0));
-}
+// colormap / palette_color (selectable palettes, Params.palette) are appended by src/render.js from src/palettes.js.
 
 @fragment
 fn fs(in: VertOut) -> @location(0) vec4f {
@@ -114,5 +108,5 @@ fn fs(in: VertOut) -> @location(0) vec4f {
     val = (h - h_eq) * params.gain;
   }
 
-  return vec4f(colormap(clamp(val, -1.0, 1.0)), 1.0);
+  return vec4f(palette_color(clamp(val, -1.0, 1.0), params.mode), 1.0);
 }

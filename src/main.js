@@ -1,6 +1,9 @@
 import { createSimulation } from './sim.js';
 import { geometries }       from './geometries/index.js';
 import { attachCameraControls } from './camera-controls.js';
+import { attachPerturbControls } from './perturb-controls.js';
+import { pickGlobe, pickMap } from './perturb.js';
+import { PALETTES, PALETTE_IDS } from './palettes.js';
 
 const status      = document.getElementById('status');
 const pauseBtn    = document.getElementById('pause-btn');
@@ -37,9 +40,12 @@ const betaVal       = document.getElementById('beta-val');
 const displaySelect = document.getElementById('display-select');
 const gainSlider    = document.getElementById('gain-slider');
 const gainVal       = document.getElementById('gain-val');
+const paletteSelect = document.getElementById('palette-select');
 const caseSelect    = document.getElementById('case-select');
-const caseLabel     = document.getElementById('case-label');
-const caseSep       = document.getElementById('case-sep');
+const icGroup       = document.getElementById('ic-group'); // <details> 'advanced: initial conditions' (T19), holds the case select
+const perturbCheck  = document.getElementById('perturb-check');
+const perturbSlider = document.getElementById('perturb-slider');
+const perturbVal    = document.getElementById('perturb-val');
 const canvasEl      = document.getElementById('canvas');
 const CANVAS_W      = canvasEl.width;
 const viewSelect    = document.getElementById('view-select');
@@ -310,7 +316,7 @@ function populatePresets(g) {
 }
 
 const CUSTOM_ID = 'custom';
-const CUSTOM_NOTE = 'Custom settings: a control was changed by hand after the preset. Choose a preset to restore it.';
+const CUSTOM_NOTE = 'Custom settings: a control was changed by hand after the scenario. Choose a scenario to restore it.';
 
 function showPresetDescription(g) {
   const custom = presetSelect.value === CUSTOM_ID;
@@ -325,7 +331,7 @@ function showPresetDescription(g) {
 // replaced by a neutral note. applyPreset drives the controls through their own events, so it raises
 // `applyingPreset`; those events must not count as user edits.
 let applyingPreset = false;
-const NOT_PRESET_CONTROLS = new Set(['preset-select', 'geometry-select', 'resolution-select', 'smooth-check']);
+const NOT_PRESET_CONTROLS = new Set(['palette-select', 'perturb-check', 'perturb-slider', 'preset-select', 'geometry-select', 'resolution-select', 'smooth-check']);
 function markCustom(g) {
   if (!(g.presets?.length) || presetSelect.value === CUSTOM_ID) return;
   const o = new Option('(custom)', CUSTOM_ID);
@@ -375,6 +381,8 @@ function applyPresetControls(sim, g, p) {
   // Explicit gain wins over defaultGainFor(display) (applied by the display change above); without one the
   // display / case default stays.
   if (p.gain !== undefined) { sim.setGain(p.gain); syncGain(sim); }
+  // Optional palette id (T16, src/palettes.js); a preset without one leaves the user's palette alone (display setting).
+  if (p.palette !== undefined && PALETTE_IDS.includes(p.palette)) { paletteSelect.value = p.palette; fire(paletteSelect, 'change'); }
   if (p.terrain !== undefined) applyTerrainUI(sim, p.terrain);
   if (p.view !== undefined && sim.views?.some(v => v.id === p.view)) { viewSelect.value = p.view; fire(viewSelect, 'change'); }
   if (p.camera && sim.views) {
@@ -499,7 +507,7 @@ function applyGeometryUI(sim) {
 
   // Test-case selector: only for geometries that define test cases.
   const hasCases = !!g.testCases;
-  caseLabel.style.display = caseSep.style.display = hasCases ? '' : 'none';
+  icGroup.style.display = hasCases ? '' : 'none';
   if (hasCases) {
     while (caseSelect.options.length) caseSelect.remove(0);
     for (const c of g.testCases) caseSelect.add(new Option(c.label, c.id));
@@ -518,6 +526,7 @@ function applyGeometryUI(sim) {
   applyHLabels(sim);
   applyHiddenControls(sim);
   applyViewUI(sim);
+  setPerturbUI(sim, g.testCase === 'manual'); // click-to-perturb follows the test case (on only for 'manual'); hidden on flat
   syncForcingUI(sim);
 }
 
@@ -533,6 +542,14 @@ function applyTerrainUI(sim, enable) {
   terrainCheck.checked = sim.terrain;
   terrainNote.textContent = info ? `terrain: contours every ${info.step} m, max ${info.max} m` : '';
   terrainNote.style.display = info && sim.views && sim.terrain ? '' : 'none';
+}
+
+// Click-to-perturb mode (T20): checkbox <-> sim flag, crosshair cursor, the amplitude / sigma sliders that go with it.
+function setPerturbUI(sim, on) {
+  if (on !== undefined) sim.setClickPerturb(on);
+  perturbCheck.checked = sim.clickPerturb;
+  canvasEl.classList.toggle('perturb-on', sim.clickPerturb);
+  applyHiddenControls(sim);
 }
 
 function applyViewUI(sim) {
@@ -602,6 +619,8 @@ async function main() {
   gainSlider.value     = sim.gain;
   gainVal.textContent  = sim.gain.toFixed(0);
   displaySelect.value  = sim.mode.toString();
+  for (const pal of PALETTES) { const o = new Option(pal.label, pal.id); o.title = pal.description; paletteSelect.add(o); }
+  paletteSelect.value  = sim.palette;
   evapSlider.value     = sim.k_evap;
   evapVal.textContent  = sim.k_evap.toFixed(3);
   qsatSlider.value     = sim.q_sat;
@@ -704,6 +723,8 @@ async function main() {
     gainVal.textContent = v.toFixed(0);
   });
 
+  paletteSelect.addEventListener('change', () => { sim.setPalette(paletteSelect.value); });
+
   displaySelect.addEventListener('change', () => {
     sim.setDisplayMode(parseInt(displaySelect.value)); // also applies the geometry's default gain for the mode
     syncGain(sim);
@@ -759,6 +780,20 @@ async function main() {
   terrainCheck.addEventListener('change', () => applyTerrainUI(sim, terrainCheck.checked));
   rotateCheck.addEventListener('change', () => { sim.camera.autoRotate = rotateCheck.checked; });
   attachCameraControls(canvasEl, sim.camera, { isActive: () => sim.usesCamera, onChange: () => { dirty = true; } });
+  // Click-to-perturb (T20): a click (not a drag) adds a Gaussian height bump to the running state at the clicked lat / lon.
+  perturbCheck.addEventListener('change', () => setPerturbUI(sim, perturbCheck.checked));
+  perturbSlider.addEventListener('input', () => { perturbVal.textContent = perturbSlider.value; });
+  attachPerturbControls(canvasEl, {
+    isEnabled: () => sim.clickPerturb,
+    isCameraView: () => sim.usesCamera,
+    onClick: ({ u, v, negative }) => {
+      const hit = sim.usesCamera ? pickGlobe(sim.camera.state, u, v, sim.aspect) : pickMap(u, v);
+      if (!hit) return false;
+      const ok = sim.perturb({ lon: hit.lon, lat: hit.lat, amp: (negative ? -1 : 1) * parseFloat(perturbSlider.value) });
+      if (ok) dirty = true; // paused: redraw the new field
+      return ok;
+    },
+  });
 
   geometrySelect.addEventListener('change', () => {
     sim.setGeometry(geometrySelect.value); // resets state; may fall back to default scheme
@@ -766,7 +801,7 @@ async function main() {
     applyGeometryUI(sim);
   });
 
-  // Resolution (T18): restarts on the new grid, keeps all settings (sim.setResolution). The preset menu, display
+  // Resolution (T18): restarts on the new grid, keeps all settings (sim.setResolution). The scenario menu, display
   // list, gain and sliders are unchanged, so only what depends on the grid / dt is refreshed.
   resolutionSelect.addEventListener('change', () => {
     sim.setResolution(resolutionSelect.value);
@@ -783,6 +818,7 @@ async function main() {
     applyHLabels(sim);         // the depth slider is remembered per case (sphere: bump, kelvin)
     applyHiddenControls(sim);  // visibility can depend on the case (sigma: bump; depth: bump, kelvin)
     applyTerrainUI(sim, true); // overlay on by default for cases with topography, checkbox hidden otherwise
+    setPerturbUI(sim, caseSelect.value === 'manual'); // click-to-perturb is on for 'manual' and off for every other case (T20)
     syncForcingUI(sim);        // DeltaH bound follows the case's mean depth
   });
 

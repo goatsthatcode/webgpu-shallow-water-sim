@@ -98,14 +98,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> VertOut {
   return out;
 }
 
-// Same palette as render.wgsl.
-fn colormap(t: f32) -> vec3f {
-  let trough = vec3f(0.08, 0.02, 0.35);
-  let base   = vec3f(0.03, 0.18, 0.42);
-  let crest  = vec3f(0.72, 0.96, 0.98);
-  if (t < 0.0) { return mix(base, trough, clamp(-t, 0.0, 1.0)); }
-  return mix(base, crest, clamp(t, 0.0, 1.0));
-}
+// colormap / palette_color (Params.palette) are appended by src/render.js from src/palettes.js, same code as render.wgsl.
 
 // Raw field value of the active mode at grid index k (row-major, j = 0 south).
 fn raw_at(k: u32, src: u32) -> f32 {
@@ -140,7 +133,7 @@ fn raw_val(raw: f32) -> f32 {
 }
 
 fn display_color(raw: f32) -> vec3f {
-  return colormap(clamp(raw_val(raw), -1.0, 1.0));
+  return palette_color(clamp(raw_val(raw), -1.0, 1.0), params.mode);
 }
 
 // True latitude (radians) of Gaussian row j, from the metric buffer (cos(phi_j), south rows first).
@@ -235,8 +228,8 @@ fn terrain_overlay(col: vec3f, hs: f32, fw: f32) -> vec3f {
   c = mix(c, TERRAIN_TINT, tint);
   let k = round(hs / step);
   let lines = select(0.0, terrain_line(abs(hs - k * step), fw), k >= 1.0);
-  c = mix(c, TERRAIN_LINE, 0.85 * lines);
-  c = mix(c, TERRAIN_RIM, 0.90 * terrain_line(abs(hs - TERRAIN_EDGE), fw));
+  c = mix(c, palette_terrain_line(c, TERRAIN_LINE), 0.85 * lines);
+  c = mix(c, palette_terrain_rim(c, TERRAIN_RIM), 0.90 * terrain_line(abs(hs - TERRAIN_EDGE), fw));
   return c;
 }
 

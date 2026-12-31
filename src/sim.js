@@ -4,6 +4,8 @@ import { createTracer }       from './tracer-state.js';
 import { createRenderer }     from './render.js';
 import { GAMMA }              from './tracer-physics.js';
 import { createCamera }       from './camera.js';
+import { paletteIndex, PALETTE_IDS } from './palettes.js';
+import { perturbSpec } from './perturb.js';
 import { buildPhiEqSpec, FORCING_DEFAULTS, sunLon } from './spectral/forcing.js';
 
 const DAY = 86400;
@@ -23,6 +25,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   let beta      = 0.0;
   let gain      = 5.0;
   let mode      = 0;
+  let palette   = 0; // render colour palette (T16, src/palettes.js): a display setting like gain/mode, kept across reset / geometry / resolution switches
   let layerMode = 1; // 1 = two-layer (default), 0 = single-layer
 
   // Moisture (T8b): k_evap, k_prec are rates per model time unit (flat) / per model hour (sphere);
@@ -179,7 +182,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
 
   // ── Tick / render ─────────────────────────────────────────────────────────
   function stageParams() {
-    params.set({ step, f, H, nu4, A_eq, tau, beta, gain, mode, H2, g_prime, layerMode, lambda: effLambda(),
+    params.set({ step, f, H, nu4, A_eq, tau, beta, gain, mode, H2, g_prime, layerMode, palette, lambda: effLambda(),
                  q_sat: q_sat * Math.exp(GAMMA) }); // display scale = q_sat at the equator (render shaders normalise q by it)
     if (geometry.paramOverrides) params.set(geometry.paramOverrides());
     params.upload();
@@ -226,7 +229,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   function render(encoder, view) {
     renderer.draw(encoder, view, scheme.readBuf, viewDef && camera.uniform({ aspect: viewDef.aspect, interp: smooth, terrain: terrain ? (geometry.terrainInfo?.step ?? 0) : 0,
       // sun marker (T13b): while the point-sun forcing is on, a dot at the subsolar point (lon follows the moving sun)
-      sun: forcing.enabled && forcing.mode === 'point-sun' ? { lon: currentSunLon(), lat: forcing.declination } : null }));
+      sun: forcing.enabled && forcing.mode === 'point-sun' ? { lon: currentSunLon(), lat: forcing.declination } : null }), palette);
   }
 
   function reset() {
@@ -237,6 +240,18 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     else if (diurnalActive()) pushForcing(scheme, false); // sun back to the slider longitude at t = 0
     scheme.setCur(0);
     tracer.reset();
+  }
+
+  // Click-to-perturb (T20, sphere): add a Gaussian height bump of `amp` metres (negative = depression) at (lon, lat) degrees to
+  // the RUNNING state. Width = the sigma slider (e-folding radius 2 sigma rad, as the 'bump' IC). The spectrum is built on the
+  // CPU (area mean removed: Phi'_00 stays 0) and added by the scheme (scheme.addPhiSpec), which also rewrites the grid fields.
+  // Returns false (no-op) on geometries / schemes without it. `clickPerturb` is the UI mode flag (cursor, hidden sliders).
+  let clickPerturb = false;
+  function perturb({ lon, lat, amp }) {
+    if (!scheme.addPhiSpec || !Number.isFinite(lon + lat + amp)) return false;
+    const { spec } = perturbSpec({ T: scheme.T, nlat: ny, nlon: nx, lon, lat, sigma, amp });
+    scheme.addPhiSpec(spec);
+    return true;
   }
 
   // Geometry-specific IC selector (sphere test cases). Changing it resets the state.
@@ -337,7 +352,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
   }
 
   return {
-    tick, render, redraw, reset, setScheme, setGeometry, setResolution, setTestCase, setGeometryParam, setView,
+    tick, render, redraw, reset, perturb, setScheme, setGeometry, setResolution, setTestCase, setGeometryParam, setView,
     get resolution()  { return geometry.resolution ?? null; },
     get resolutions() { return geometry.resolutions ?? null; },
     get nx() { return nx; },
@@ -368,6 +383,8 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     setBeta(v)       { beta = v; },
     setGain(v)       { gain = v; },
     setMode(v)       { mode = clampMode(v); },
+    // Colour palette by id or index (PALETTES in src/palettes.js); renderer-only, never touches the simulation state.
+    setPalette(v)    { palette = paletteIndex(v); },
     // UI entry point: switches the display mode and applies the geometry's default gain for it
     // (geometry.defaultGainFor(mode)); setMode leaves the gain alone.
     setDisplayMode,
@@ -391,8 +408,16 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     },
     get moisture()   { return moisture; },
     // Controls hidden by the active geometry plus, while moisture is off, its moisture controls.
+    get perturbSupported() { return !!scheme.addPhiSpec; },
+    get clickPerturb() { return clickPerturb && !!scheme.addPhiSpec; },
+    setClickPerturb(on) { clickPerturb = !!on; },
     get hiddenControls() {
-      const h = [...(geometry.hiddenControls ?? []), ...(moisture ? [] : geometry.moistureControls ?? [])];
+      let h = [...(geometry.hiddenControls ?? []), ...(moisture ? [] : geometry.moistureControls ?? [])];
+      // click-to-perturb (T20): its checkbox exists on the sphere only; the amplitude slider and the width (sigma, normally
+      // bump-only) slider show while the mode is on
+      if (!scheme.addPhiSpec) h.push('perturb-check', 'perturb-slider');
+      else if (!clickPerturb) h.push('perturb-slider');
+      else h = h.filter((id) => id !== 'sigma-slider');
       const fc = geometry.forcingControls; // sphere: sub-controls only while forcing is on, sun longitude only for point-sun, coupling only with moisture
       if (fc) {
         if (!forcing.enabled) h.push(...fc.sub);
@@ -462,6 +487,7 @@ export function createSimulation(device, canvasFormat, initialScheme, initialGeo
     get beta()       { return beta; },
     get gain()       { return gain; },
     get mode()       { return mode; },
+    get palette()    { return PALETTE_IDS[palette]; },
     get layerMode()  { return layerMode; },
     get k_evap()     { return k_evap; },
     get tracer()     { return tracer; },

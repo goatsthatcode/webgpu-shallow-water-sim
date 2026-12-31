@@ -27,7 +27,7 @@ Features:
 - Ray-cast 3D globe (drag, zoom, auto-rotate) and an equirectangular map, both with bilinear sampling option.
 - Flat torus: LF and RK4 schemes, 1-slab or 2-slab, f-plane/beta-plane, thermal relaxation, hyperdiffusion.
 - Moisture tracer with semi-Lagrangian advection, q_sat(T), evaporation, precipitation, accumulated precipitation display and latent-heating feedback.
-- Preset menus with a one-line "what to look for" description per preset, for both geometries.
+- Scenario menus (a scenario = initial condition + sliders + display + view + moisture + forcing in one choice) with a one-line "what to look for" description per scenario, for both geometries. Click-to-perturb on the sphere (see below).
 - A moisture on/off switch; with it off the tracer does no GPU work at all (plain shallow water).
 
 ---
@@ -94,7 +94,7 @@ With dt = 600 s the per-step factor is 0.946 at l = T and `1 − 8.4e-14` at l =
 
 GPU (float32) versus the float64 CPU solver, from `tests/swe-sphere-gpu.html` as documented in `docs/SPEC-T7-sphere-swe.md`: case 2 after 5 days l2(h) = 1.2e-7 (alpha 0) and 2.6e-7 (alpha pi/4); case 5 day-15 snapshot samples differ from the CPU by at most 0.0095 m; one filtered RK4 step differs by about 1e-6 of the field maximum. The f32 limit dominates those numbers.
 
-Test cases in the UI (`src/geometries/sphere-ic.js`): `WS2: steady zonal flow`, `WS2: steady flow, tilted 45°` (uses the rotated Coriolis parameter, so the flow stays steady), `WS5: flow over a mountain`, `height bump, resting sphere` (default), `Rossby-Haurwitz wave R=4`, `equatorial bump (Kelvin wave)`, `Galewsky jet (barotropic instability)`, `Galewsky jets, both hemispheres`, and `rest (uniform depth; for radiative forcing)` (a motionless layer of uniform depth, 5000 m by default, set by the mean-depth slider, no terrain: the starting point for the forcing below). The balanced cases (R-H, Galewsky) get their height from nonlinear balance computed on the CPU at the page's truncation.
+Test cases in the UI (`src/geometries/sphere-ic.js`): `WS2: steady zonal flow`, `WS2: steady flow, tilted 45°` (uses the rotated Coriolis parameter, so the flow stays steady), `WS5: flow over a mountain`, `height bump, resting sphere` (default), `Rossby-Haurwitz wave R=4`, `equatorial bump (Kelvin wave)`, `Galewsky jet (barotropic instability)`, `Galewsky jets, both hemispheres`, `rest (uniform depth; for radiative forcing)` (a motionless layer of uniform depth, 5000 m by default, set by the mean-depth slider, no terrain: the starting point for the forcing below) and `manual (click to perturb)` (the same resting layer; you add the bumps by clicking, see below). They are chosen in the collapsed `advanced: initial conditions` group (`initial condition` menu), or set by a scenario. The balanced cases (R-H, Galewsky) get their height from nonlinear balance computed on the CPU at the page's truncation.
 
 ### Radiative forcing and drag (sphere; T13)
 
@@ -216,7 +216,7 @@ Block meaning: 0 = free-surface height h (m), 1 = u (m/s), 2 = v (m/s), 3 = rela
 
 ## Controls reference
 
-Controls are hidden, not greyed out, when a geometry does not use them. The table columns "Flat" and "Sphere" give what applies. The Ω, test case, view and smooth/auto-rotate controls exist only on the sphere; the scheme menu, layer buttons, f, β, A_eq, τ, ν₄, H₂ and g′ exist only on the flat grid.
+Controls are hidden, not greyed out, when a geometry does not use them. The table columns "Flat" and "Sphere" give what applies. The Ω, initial condition, click-to-perturb, view and smooth/auto-rotate controls exist only on the sphere; the scheme menu, layer buttons, f, β, A_eq, τ, ν₄, H₂ and g′ exist only on the flat grid.
 
 ### Row 1 — Playback, geometry, scheme
 
@@ -224,11 +224,13 @@ Controls are hidden, not greyed out, when a geometry does not use them. The tabl
 |---|---|---|---|
 | pause / play | | playing | While paused, changing a control still redraws one frame |
 | speed | 1–30 steps/frame | 2 | Simulation steps per rendered frame (flat: 0.4 each; sphere: T42 steps of 600 s, i.e. speed × 600 s of model time per frame at every resolution: T63 / T85 run 1.5x / 2x as many steps, shown next to the slider) |
-| reset | | | Reloads the IC; σ, depth and test case changes also reset |
+| reset | | | Reloads the IC; σ, depth and initial-condition changes also reset |
 | geometry | flat / sphere | sphere | Switching resets the state and keeps the shared sliders, except that gain takes the new geometry's default and λ is reset to 0 |
 | resolution | T42 (64×128) / T63 (96×256) / T85 (128×256) | T42 | Sphere only. Restarts at t = 0 on the new grid and keeps every other setting (see "Sphere resolution") |
-| test case | the 8 sphere cases above | height bump | Sphere only. Changing it resets and applies the case's default gain |
-| preset | per-geometry list (see below) | first entry (`default`) | Applies sliders, scheme, layers, display, view and camera, then resets; the description line shows what to look for |
+| initial condition | the 10 sphere cases above | height bump | Sphere only, inside the collapsed `advanced: initial conditions` group (a `<details>` under the scenario menu). Changes ONLY the starting state: resets the run, applies the case's default gain, keeps every other setting (a scenario, by contrast, sets the whole bundle). Changing it by hand marks the scenario menu `(custom)`; the click-to-perturb checkbox follows it (on for `manual`, off otherwise) |
+| click to perturb | on/off | off (on for `manual`) | Sphere only. A click on the globe or map adds a Gaussian height bump to the running state; see "Click to perturb" |
+| perturb amplitude | 10–500 m, step 10 | 100 | Shown while click-to-perturb is on. Height of the bump a click adds (shift-click: the same size, negative) |
+| scenario | per-geometry list (see below) | first entry (`default`) | A whole bundle: initial condition, sliders, scheme, layers, display, view, camera, moisture and forcing; applying one resets the run and the description line shows what to look for. Shows `(custom)` once you change a setting by hand |
 | scheme | Lax-Friedrichs / RK4 | Lax-Friedrichs | Flat only. State is preserved when switching |
 | layers | 1-slab / 2-slab | 2-slab | Flat only. Switching resets |
 
@@ -250,6 +252,7 @@ Controls are hidden, not greyed out, when a geometry does not use them. The tabl
 | view | map / globe | globe | Sphere only. Same data, modes and gain; the simulation keeps running. The map is 2:1 equirectangular, the globe is 1:1 |
 | display | see below | h anomaly | |
 | gain | flat 1–40; sphere 1–200 | flat 5 (8 for the precipitation-rate display); sphere per case (bump 25, WS2/WS5 5, Kelvin 200 for h and 40 for vorticity, moisture modes 5) | Colormap amplification; resets to a readable default when the display mode or test case changes |
+| palette | default (blue) / colour-blind safe (blue-orange) / viridis / rain (blues) / inferno / greyscale (print) | default | Flat and sphere (map and globe). Display only: the simulation is not touched, and the choice is kept across geometry, resolution and preset changes (a preset may set it with an optional `palette` id). Every palette covers every display mode: signed fields (anomalies, vorticity, zonal wind) use its diverging variant, non-negative ones (moisture, precipitation, wind speed) its sequential variant; `default` is the original map for all modes. Terrain contours and grid lines pick light or dark ink against the palette. See `docs/SPEC-T16-palettes.md` |
 | smooth | on/off | map off, globe on | Sphere only. Bilinear interpolation between grid points (removes the blocky look) |
 | terrain | on/off | on for WS5 and the `mountain` preset | Sphere, test cases with topography only (WS5; hidden otherwise). Overlay on map and globe: warm translucent tint, contour lines every 500 m and a white outline of the footprint (50 m) of the surface height h_s, with a one-line caption under the status text. Display only; does not change the simulation |
 | auto-rotate | on/off | off | Globe only. Spins the globe at 8 degrees per second |
@@ -277,7 +280,7 @@ The colormap is shared by all modes: negative → deep indigo, zero → ocean bl
 | double-click / double-tap | reset the camera (also clears the tilt) |
 | auto-rotate checkbox | slow spin |
 
-Touch is supported. A 30-degree graticule is drawn, fainter when zoomed out. Applying a sphere preset also sets the camera (and turns auto-rotate off).
+Touch is supported. A 30-degree graticule is drawn, fainter when zoomed out. Applying a sphere scenario also sets the camera (and turns auto-rotate off).
 
 ### Row 4 — Forcing / dissipation (flat only)
 
@@ -323,9 +326,20 @@ Forcing settings persist across `reset`, scheme changes and geometry switches (a
 
 ---
 
-## Presets
+## Click to perturb (sphere)
 
-Each preset sets sliders, scheme, layers, display and gain, and then resets the run; its description line (the "what to look for") appears under the controls. Changing any control a preset sets (a slider, select, checkbox or layer button) by hand switches the menu to a disabled `(custom)` entry and replaces the description with a neutral note; choosing a preset again re-applies it. The theory numbers below are what the headless checks gate against; the checks are `tests/flat-demos.html` (flat, tolerances in the page) and `tests/sphere-demos.test.mjs` (sphere, float64 CPU solver, output quoted from a run for this README).
+Tick `click to perturb` (it turns on by itself for the `manual (click to perturb)` initial condition, a resting rotating layer, and off for every other case) and click the globe or the map: a Gaussian height bump `amp * exp(-(d/r0)^2)`, `d` = great-circle distance to the clicked point, is added to the **running** state. The cursor becomes a crosshair while it is on.
+
+- **Width:** the `σ` slider, with the same law as the `height bump` initial condition: `r0 = 2 σ` radians (σ 0.10 = 0.2 rad = 11.5 degrees of arc = 1270 km; the slider spans 0.03 to 0.20, i.e. 380 km to 2550 km). It takes effect at the next click. At T42 the narrowest widths (σ below about 0.05, under three grid cells) are smoothed by the truncation: a σ 0.03 bump differs from the ideal Gaussian by up to 15% of its amplitude.
+- **Amplitude:** the `perturb amplitude` slider, 10 to 500 m (default 100). **Shift-click or alt-click** (a touch **long-press**, 0.45 to 3 s without moving) adds a depression of the same size instead.
+- **Click vs drag:** a click is a press and release within 5 px and 300 ms. Anything that moves further is a drag (rotates the globe as before), a second finger is a pinch, a slow mouse press does nothing; the wheel and pinch zoom are unchanged. A **double-click on the globe** resets the camera as before and adds **one** bump (the second click of the pair is ignored, because the reset moves the surface under it); on the map both clicks add a bump.
+- **Physics:** only the height is perturbed (no wind), so the bump is geostrophically unbalanced: a ring of gravity waves leaves at about sqrt(g H) (220 m/s at 5000 m, once round the planet in about two days) while a part of a large bump stays as a balanced vortex (the same adjustment as the `adjustment` scenarios). The area mean is removed (the layer elsewhere is lowered by about 1% of the amplitude at σ 0.10) so the total mass is unchanged. The tracer (moisture) is not touched.
+- Works with moisture on or off, forcing on or off (also the moving sun), at T42 / T63 / T85, and while paused (the picture updates at once). A resolution switch or reset rebuilds the state from the initial condition; clicks after that apply to the new state. Details and checks: `docs/SPEC-T20-perturb.md`.
+- **Limits:** clicks within about 3 degrees of the globe's limb, outside the disc or outside the canvas are ignored. On the other initial conditions the checkbox can be switched on by hand (the bump is then added on top of the running flow); it is off by default there so that dragging never surprises you. The map picks plain latitude (the map is linear in latitude) and the nearest-grid rendering means the bump's centre is only drawn to the nearest cell (2.8 degrees at T42).
+
+## Scenarios (presets)
+
+A scenario (the `scenario` menu; called a preset in the code and the tables below) is a whole bundle: initial condition, sliders, display, view, moisture and forcing. Each one sets sliders, scheme, layers, display and gain, and then resets the run; its description line (the "what to look for") appears under the controls. Changing any control a preset sets (a slider, select, checkbox or layer button) by hand, including the initial condition in the advanced group, switches the menu to a disabled `(custom)` entry and replaces the description with a neutral note; choosing a scenario again re-applies it. The theory numbers below are what the headless checks gate against; the checks are `tests/flat-demos.html` (flat, tolerances in the page) and `tests/sphere-demos.test.mjs` (sphere, float64 CPU solver, output quoted from a run for this README).
 
 ### Flat presets
 
@@ -363,7 +377,16 @@ The forcing presets all start from the `rest` test case, set the speed to 4 step
 | `slow day (10-day diurnal cycle)` | Map, h anomaly (gain 12, speed 4): same planet with a 10-day day; two warm lobes under the sun travel with it, 3x larger swing; wind speed shows a band trailing east | same, day 240 h; ±137 m; one lap per ~6 s |
 | `sun-driven moisture (coupled)` | Globe, tracer q: equinox forcing with moisture coupled to the height field; the moist belt follows the warm tropics and dry air sits over the cold poles; try the season slider (the wet belt moves into the summer hemisphere) | defaults + coupling; q after 30 days: tropical plateau, high latitudes dry |
 
-Williamson case 2 is available as a test case (not as a preset) and should look completely steady.
+The precipitation presets (T15) all use the precipitation-rate display, moisture on (evaporation 0.05, precipitation 2 per hour, q_sat 1, latent heating 0) and speed 4. The moisture model has no vertical motion or convergence, so rain only appears where air is carried into a place that holds less water (cooler, or a falling q_sat): classic orographic rain and an ITCZ are **not** reproduced, and the descriptions say so. Numbers are measured on the float64 CPU harness (`tests/precip-demos.test.mjs`).
+
+| Preset | What to look for | Numbers |
+|---|---|---|
+| `rain around a mountain (WS5)` | Globe, gain 2, terrain overlay: from day 3 the mountain is DRY and a heavy rain patch sits just downstream (east); upwind is unremarkable. The flow is pushed around the mountain; poleward-turning air cools and rains | rate in 20-45N boxes: mountain 0.3x the latitude mean, upwind 1.0x, lee 2.1x (lee/upwind 2.0-2.4 over days 3-10, same at T63); corr(rain anomaly, meridional wind) 0.9 |
+| `rain follows the sun (10-day day, coupled)` | Map, gain 1: two rain patches either side of the equator follow the westward sun but trail it by about 2 days (east of the yellow dot); the day side gets twice the night side. Needs ~10 days | precipitation-weighted longitude 74-75 deg east of the subsolar point, steady (range 0.3 deg); concentration 0.73, day/night 1.95; uncoupled 0.33 and 1.34. A static sun (coupled): within 12 deg, day/night 2.3 (uncoupled 0.7) |
+| `seasonal rain belt (solstice, coupled)` | Map, gain 3, ~30 days: a smooth gradient of rain that increases toward the warm summer side, NOT a narrow tropical belt; the summer pole is the wettest place. Move the season slider to watch it follow the sun | day 30-40: north half 67% of the rain (50% at equinox), rain-weighted latitude +11 deg (0 at equinox), P(60N)/P(60S) 8.5; wettest latitude 82 N |
+| `rain along the jet roll-up (Galewsky)` | Globe, gain 3: day 1 dry, then a smooth zonal pattern; as the jet wave rolls up (days 3-6) the rain breaks into wet and dry patches following the meanders (wet where air flows poleward). The latent-heating slider has no visible effect | eddy rain x49 from day 2 to 6, corr with meridional wind 0.84-0.98; lambda 1500 m (slider max) changes eddy vorticity by 3% at day 6 |
+
+Williamson case 2 is available as an initial condition (not as a scenario) and should look completely steady.
 
 ---
 
@@ -453,7 +476,9 @@ Look for westward-propagating cyclone/anticyclone patterns in the vorticity disp
 index.html             controls markup (all sliders, rows, selects)
 vite.config.js         base path /webgpu-shallow-water-sim/
 src/
-  main.js              UI wiring, WebGPU init, RAF loop, presets, geometry-driven control visibility
+  main.js              UI wiring, WebGPU init, RAF loop, scenarios (presets), geometry-driven control visibility
+  perturb.js           Click-to-perturb maths (Gaussian spectrum with zero mean, map / globe picking), pure JS
+  perturb-controls.js  Click / tap detection for click-to-perturb (drag, double-click, shift, long-press rules)
   sim.js               Scheme-agnostic core: owns geometry/tracer/renderer, params staging, tick/render/reset
   params.js            Params uniform layout (JS side); shaders/params.wgsl is the WGSL side
   swe-state.js         Two ping-pong state buffers + IC upload (geometry supplies the IC)
@@ -543,7 +568,7 @@ One 80-byte (20 × 4) uniform shared by all shaders (`src/params.js` ↔ `src/sh
 | [16] | f32 | q_sat (render normalisation: equatorial q_sat) |
 | [17] | f32 | h_ref (sphere render: area-mean depth of the IC, m) |
 | [18] | f32 | λ (latent heating, flat LF/RK4; sphere uses its own uniform) |
-| [19] | — | reserved |
+| [19] | u32 | palette (render colour palette index, `src/palettes.js`; 0 = default) |
 
 ### State buffers
 
@@ -567,6 +592,7 @@ Run from the repo root. Timings are from the machine used for this README.
 | `node tests/legendre.test.mjs` | Gauss-Legendre nodes, P_l^m tables, round trips, Laplacian eigenvalues | < 1 s |
 | `node tests/sht.test.mjs` | Spherical harmonic transform on analytic fields | < 1 s |
 | `node tests/camera.test.mjs` | Globe camera maths | < 1 s |
+| `node tests/perturb.test.mjs` | Click-to-perturb: spectrum has exactly zero mean and reproduces the Gaussian (T42), width law = the bump IC, map and globe picking round trips, limb / outside-the-disc clicks | < 1 s |
 | `node tests/sphere-ic.test.mjs` | Sphere ICs vs the CPU solver's; every case at T63 / T85 consistent with T42 | ~2 s |
 | `node tests/latent.test.mjs` | Latent-heating source maths | ~2 s |
 | `node tests/forcing.test.mjs [--long]` | Insolation, equilibrium spectrum (also at T63 / T85), relaxation / drag e-folding, mass, stability; `--long` adds the 100-day spin-ups (gradient-wind balance, jet speeds) | ~35 s (`--long` ~4 min more) |
@@ -610,6 +636,8 @@ These pages exercise the real WebGPU code and are served by the dev server. Open
 | `forcing-gpu.html` | Radiative relaxation + drag kernel vs the CPU reference; forcing-off bit-exactness; stability; no leaks; T63 / T85 forced step and 1 day vs CPU; diurnal (moving sun) kernel vs CPU at T42 (3 days), T63, T85, step-index and toggle checks | |
 | `forcing-sim.html` | Sim-level forcing (T13c) and diurnal cycle (T13b): defaults, enable/disable returns to the unforced trajectory, settings kept across reset / scheme / geometry / resolution round trips, DeltaH bound, moisture coupling, sun longitude vs the f64 formula at T42/T63, day-length re-anchoring, 26 switches without leaks | |
 | `moisture-toggle.html` | Moisture off is bit-identical to moisture on with λ = 0; no tracer pass while off | |
+| `perturb-gpu.html` | Click-to-perturb on the GPU: bump at the right place and size (T42/T63/T85), mass unchanged, 1 model day vs the float64 CPU solver, linearity, forcing / moisture on, lazy buffer, 25 inject + resolution switches without leaks | ~1 min |
+| `perturb-e2e.html` | Click-to-perturb end to end with pointer events on the real page (map, globe, drag, double-click, shift, touch tap / long-press), the advanced group and the `(custom)` scenario behaviour | ~1 min |
 | `sphere-presets.html` | Every preset (both geometries) applies the expected controls and stays finite; resolution switches keep every setting, all presets at T85, 30 resolution / geometry switches without leaks | embeds the real page |
 | `flat-demos.html` | Flat GFD presets against linear theory; `?only=kelvin` etc. runs one | long (15 checks) |
 | `flat-snapshot.html` | The page behind `npm run test:flat` | normally run via the script |

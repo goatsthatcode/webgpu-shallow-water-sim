@@ -71,7 +71,7 @@ fn fs(in: VertOut) -> @location(0) vec4f {
   let facing = smoothstep(0.04, 0.30, nv);
   let lon_ok = 1.0 - smoothstep(3.0, 8.0, px_lon);
   let g = max(grid_line_aa(dlon, px_lon) * lon_ok, grid_line_aa(dlat, px_lat));
-  col = mix(col, vec3f(1.0), view.misc.y * g * facing);
+  col = mix(col, palette_grid_ink(col), view.misc.y * g * facing);
   col = sun_overlay(col, sun_d, sun_fw);
 
   col = col * mix(0.30, 1.0, pow(nv, 0.4)) + ATMO * 0.50 * pow(1.0 - nv, 3.0);

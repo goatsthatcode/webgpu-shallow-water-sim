@@ -57,6 +57,10 @@ async function main() {
   check('page starts on the sphere with test case bump, moisture on', sim.geometry.id === 'sphere' && sim.testCase === 'bump' && $('moisture-check').checked);
   const FCTRL = ['forcing-check', 'fmode-select', 'season-slider', 'sunlon-slider', 'deltah-slider', 'taurad-slider', 'taudrag-slider', 'couple-check', 'diurnal-check', 'daylen-slider'];
   check('forcing: checkbox default off and shown; sub-controls hidden while off', !$('forcing-check').checked && !sim.forcingEnabled && visible('forcing-check') && FCTRL.slice(1).every(id => !visible(id)));
+  // T19: the menu is called 'scenario'; the test-case select lives in the closed <details> 'advanced: initial conditions', labelled 'initial condition'
+  check("menu label text is 'scenario' (not 'preset'); tooltip says a scenario is a whole bundle and resets the run", /^scenario/.test($('preset-label').textContent.trim()) && !/preset/i.test($('preset-label').textContent) && /whole bundle/.test($('preset-label').title) && /resets the run/.test($('preset-label').title));
+  check("initial-condition select: inside a closed <details id=ic-group> 'advanced: initial conditions', label 'initial condition', not 'test case'",
+    $('case-select').closest('details') === $('ic-group') && !$('ic-group').open && $('ic-group').querySelector('summary').textContent === 'advanced: initial conditions' && /^initial condition/.test($('case-label').textContent.trim()) && !/test case/i.test($('case-label').textContent) && W.getComputedStyle($('ic-group')).display !== 'none');
   check('preset menu visible on the sphere', $('preset-label').style.display !== 'none' && $('preset-select').options.length >= 12,
     `(${[...$('preset-select').options].map(o => o.value).join(', ')})`);
 
@@ -280,10 +284,36 @@ async function main() {
     for (const m of [9, 10]) { $('display-select').value = String(m); fire($('display-select'), 'change'); await runSteps(2); check(`display mode ${m}: sim mode ${sim.mode}, default gain 5`, sim.mode === m && sim.gain === 5); }
   }
 
+  // precipitation presets (T15): display = precipitation rate, moisture on, rain actually falls (finite, non-negative, > 0)
+  // after a few model days; at T42 (default) and T63 (steps scaled to the same model time)
+  {
+    const sel = $('preset-select'), rsel = $('resolution-select');
+    const PRE = { 'mountain-rain': { days: 4, coupled: false }, 'rain-belt-solstice': { days: 6, coupled: true }, 'sun-chasing-rain': { days: 6, coupled: true }, 'jet-rain': { days: 4, coupled: false } };
+    const ids = sim.geometry.presets.map((p) => p.id);
+    check('T15 presets exist: ' + Object.keys(PRE).join(', '), Object.keys(PRE).every((id) => ids.includes(id)));
+    for (const r of ['T42', 'T63']) {
+      if (rsel.value !== r) { rsel.value = r; fire(rsel, 'change'); await sleep(30); }
+      for (const [id, o] of Object.entries(PRE)) {
+        sel.value = id; fire(sel, 'change'); await sleep(50);
+        const p = sim.geometry.presets.find((x) => x.id === id);
+        await runSteps(Math.round(o.days * 144 * 600 / sim.geometry.dt));
+        const n = sim.nx * sim.ny;
+        const pr = await readback(device, latest['tracer-precip'], n * 4), ac = await readback(device, latest['tracer-accum'], n * 4), q = await readback(device, latest['tracer-0'], n * 4);
+        let fin = true, neg = false, pmax = 0, amax = 0, qmax = 0;
+        for (let k = 0; k < n; k++) { if (!Number.isFinite(pr[k] + ac[k] + q[k])) fin = false; if (pr[k] < 0 || ac[k] < 0 || q[k] < 0) neg = true; pmax = Math.max(pmax, pr[k]); amax = Math.max(amax, ac[k]); qmax = Math.max(qmax, q[k]); }
+        check(`${r} ${id}: rate display (7), moisture on, coupling ${o.coupled}, rain falls (max rate ${pmax.toExponential(2)}, accum ${amax.toFixed(2)}, q ${qmax.toFixed(2)}) after ${o.days} d`,
+          sim.mode === 7 && sim.moisture && sim.couplingActive === o.coupled && fin && !neg && pmax > 1e-3 && amax > 0.05 && qmax > 0.2 && sim.gain === p.gain && errors.length === 0);
+      }
+    }
+    if (rsel.value !== 'T42') { rsel.value = 'T42'; fire(rsel, 'change'); await sleep(30); }
+    sel.value = 'default'; fire(sel, 'change'); await sleep(50);
+  }
+
   // flat: switch geometry, apply every flat preset (explicit gain honoured), back to the sphere
   $('geometry-select').value = 'flat'; fire($('geometry-select'), 'change'); await sleep(100);
   check('flat: preset menu populated, description line handled', $('preset-select').options.length >= 1,
     `(${[...$('preset-select').options].map(o => o.value).join(', ')})`);
+  check('flat: the advanced initial-condition group is hidden (as the test-case select was)', W.getComputedStyle($('ic-group')).display === 'none');
   check('flat: gain slider range back to the page 1..40', $('gain-slider').max === '40');
   check('flat: geometry switch resets the menu to default (no custom)', $('preset-select').value === 'default' && ![...$('preset-select').options].some(o => o.value === 'custom'));
   await customCheck('flat', 'gravity-waves', [

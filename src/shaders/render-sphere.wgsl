@@ -30,7 +30,7 @@ fn fs(in: VertOut) -> @location(0) vec4f {
     let hs = sample_src(in.uv.x, phi, 1u);
     col = terrain_overlay(col, hs, fwidth(hs));
   }
-  if (on_grid) { col = mix(col, vec3f(1.0), 0.12); }
+  if (on_grid) { col = mix(col, palette_grid_ink(col), 0.12); }
   col = sun_overlay(col, sun_d, sun_fw);
   return vec4f(col, 1.0);
 }

@@ -70,7 +70,7 @@ const TRACER_RATE_UNIT = 3600; // s
 // few tens of metres within ~2 days, invisible at the WS5-tuned gain 5. Colour saturation at gain G:
 // h anomaly 700 m x 5/G, vorticity 3e-5 /s x 5/G (sphere-display.wgsl). Tuned from screenshots (T11a).
 const DEFAULT_GAIN = {
-  bump: 25, ws2: 5, 'ws2-tilt': 5, ws5: 5,
+  bump: 25, manual: 25, ws2: 5, 'ws2-tilt': 5, ws5: 5,
   rh4: { 0: 5, 1: 2, default: 5 },             // h anomaly -810..+540 m, |zeta| <= ~1e-4
   kelvin: { 0: 150, 1: 40, default: 150 },     // 500 m depth: 50 m bump, ~20-26 m Kelvin crest (saturates at 23 m)
   galewsky: { 0: 5, 1: 2, default: 5 },        // jet h drop ~1100 m, |zeta| <= 1.1e-4
@@ -163,6 +163,39 @@ const PRESETS = [
     forcing: { enabled: true, mode: 'zonal-mean', declination: 0, subsolarLon: 180, DeltaH: FORCING_DEFAULTS.DeltaH,
                tauRad: FORCING_DEFAULTS.tauRad / DAY, tauDrag: FORCING_DEFAULTS.tauDrag / DAY, couple: true },
     view: 'globe', camera: { lon: 180, lat: 20, distance: 3.2 } },
+  // ---- precipitation phenomena (T15). Every claim below is measured in tests/sphere-demos.test.mjs (CPU float64
+  // harness tests/precip-harness.mjs) and docs/SPEC-T8-tracers.md 'T15 results'. The tracer is an advected humidity with
+  // a saturation q_sat(T) that depends only on the (static or coupled) temperature proxy, so rain appears where air is
+  // carried into a cooler place (or q_sat falls): there is NO uplift mechanism, hence no true orographic rain.
+  { id: 'mountain-rain', label: 'rain around a mountain (WS5)',
+    terrain: true,
+    description: 'Moisture in the WS5 mountain flow (precipitation rate). NOT classic orographic uplift (the model has no vertical motion): the flow is pushed around the mountain, and air that turns poleward cools and rains. Result from day ~3: the mountain itself is DRY (about 0.3x the rain of the same latitude elsewhere) and a heavy rain patch sits just DOWNSTREAM (east) of it, about 2x the rain upwind; the Rossby wave train then adds weaker wet and dry patches around the globe.',
+    testCase: 'ws5', omega: 1, values: { [SPEED]: 4, 'evap-slider': 0.05, 'prec-slider': 2, 'qsat-slider': 1, 'lambda-slider': 0 },
+    display: 7, gain: 2, moisture: true,
+    view: 'globe', camera: { lon: -60, lat: 35, distance: 3.0 } },
+  { id: 'sun-chasing-rain', label: 'rain follows the sun (10-day day, coupled)',
+    description: 'The 10-day-day planet with moisture coupled to the temperature (precipitation rate, map). Two rain patches, one either side of the equator, follow the westward-moving sun but TRAIL it: the rain sits about 75 deg (~2 days) EAST of the subsolar point (yellow dot), and the day side gets about twice the rain of the night side. Needs ~10 days to settle. With the coupling switched off the pattern is much weaker (about half as concentrated) and sits on the other side of the sun.',
+    testCase: 'rest', omega: 1, depth: 1000, values: { [SPEED]: 4, 'evap-slider': 0.05, 'prec-slider': 2, 'qsat-slider': 1, 'lambda-slider': 0 },
+    display: 7, gain: 1, moisture: true, terrain: false,
+    forcing: { enabled: true, mode: 'point-sun', declination: 0, subsolarLon: 180, DeltaH: 600, tauRad: 1, tauDrag: 5, couple: true,
+               diurnal: true, dayLength: 240 },
+    view: 'map', camera: { lon: 180, lat: 10, distance: 3.2 } },
+  { id: 'rain-belt-solstice', label: 'seasonal rain belt (solstice, coupled)',
+    description: 'Solstice forcing (sun over 23.5 N) with moisture whose saturation follows the forced temperature (precipitation rate, map; needs ~30 days to settle). Rain is a broad, smooth gradient that grows toward the warm summer side: the northern half gets about 2/3 of the global rain (the southern half 1/3) and the rain-weighted latitude sits ~11 deg north (0 at equinox). The wettest place is the SUMMER POLE, not a narrow tropical band: the model has no convergence, so this shows where the air can hold the most water, not an ITCZ. Move the season slider to see the pattern follow the sun.',
+    testCase: 'rest', omega: 1, depth: 5000, values: { [SPEED]: 4, 'evap-slider': 0.05, 'prec-slider': 2, 'qsat-slider': 1, 'lambda-slider': 0 },
+    display: 7, gain: 3, moisture: true, terrain: false,
+    forcing: { enabled: true, mode: 'zonal-mean', declination: 23.5, subsolarLon: 180, DeltaH: FORCING_DEFAULTS.DeltaH,
+               tauRad: FORCING_DEFAULTS.tauRad / DAY, tauDrag: FORCING_DEFAULTS.tauDrag / DAY, couple: true },
+    view: 'map', camera: { lon: 180, lat: 10, distance: 3.2 } },
+  { id: 'jet-rain', label: 'rain along the jet roll-up (Galewsky)',
+    description: 'The Galewsky jet with moisture (precipitation rate). Day 1 is dry while the air fills up, then rain is a smooth zonal pattern, wetter toward the tropics. As the jet wave grows and rolls up (days 3-6) the rain breaks into wet and dry patches that follow the meanders: heavy where air flows poleward (cooling), dry where it flows equatorward (correlation with the north-south wind 0.8-0.97). Eddy rain grows ~50x from day 2 to day 6, tracking the roll-up. The latent-heating slider barely matters here (under 5% change in eddy vorticity at its maximum over 6 days).',
+    testCase: 'galewsky', omega: 1, values: { [SPEED]: 4, 'evap-slider': 0.05, 'prec-slider': 2, 'qsat-slider': 1, 'lambda-slider': 0 },
+    display: 7, gain: 3, moisture: true,
+    view: 'globe', camera: { lon: 90, lat: 55, distance: 3.0 } },
+  { id: 'click-to-perturb', label: 'click to perturb (sandbox)',
+    description: 'A resting rotating sphere: click (or tap) the globe or map to drop a height bump there, shift-click (long-press on touch) for a dip. Watch gravity waves ring outward, bend with the rotation, and refocus on the opposite side after about a day. Width follows the sigma slider, size the perturb amplitude slider.',
+    testCase: 'manual', omega: 1, values: { [SPEED]: 2, 'lambda-slider': 0 },
+    display: 0, moisture: false, view: 'globe', camera: { lon: 0, lat: 20, distance: 3.2 } },
 ];
 
 // Sphere geometry: single-layer shallow water on a rotating sphere, SI units, spectral solver.
@@ -279,7 +312,7 @@ export function createSphereGeometry(device, { resolution = DEFAULT_RESOLUTION, 
         'H2-slider', 'gp-slider', 'f-slider', 'beta-slider', 'Aeq-slider', 'tau-slider',
         'nu4-slider', 'layers-group', 'scheme-select',
       ];
-      if (testCase !== 'bump') hide.push('sigma-slider');
+      if (testCase !== 'bump') hide.push('sigma-slider'); // (sim.js shows it again while click-to-perturb is on, T20)
       if (!(testCase in depths)) hide.push('H-slider');
       return hide;
     },
