@@ -14,6 +14,8 @@
     canvas { display: block; border: 1px solid #222; max-width: 100%; height: auto; }
     canvas.camera-view { cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
     canvas.camera-view:active { cursor: grabbing; }
+    canvas.perturb-on, canvas.perturb-on:active { cursor: crosshair; } /* click-to-perturb (T20): click adds a bump, a drag still rotates the globe */
+    canvas.perturb-on:not(.camera-view) { touch-action: manipulation; }
     #status { font-size: 12px; color: #555; }
 
     .controls-row {
@@ -36,9 +38,16 @@
     select { background: #111; border: 1px solid #444; color: #aaa; font-family: monospace; font-size: 13px; padding: 3px 6px; border-radius: 3px; cursor: pointer; }
     select:hover { border-color: #3af; }
     #preset-desc { font-size: 12px; color: #8ab; max-width: 760px; text-align: center; line-height: 1.4; }
+    /* "advanced: initial conditions" group (T19): a collapsed <details> that looks like the control rows */
+    #ic-group { font-size: 13px; color: #aaa; text-align: center; }
+    #ic-group summary { cursor: pointer; color: #777; list-style: none; display: inline-block; padding: 2px 6px; border-radius: 3px; }
+    #ic-group summary::before { content: '\25B8  '; }
+    #ic-group[open] summary::before { content: '\25BE  '; }
+    #ic-group summary:hover, #ic-group[open] summary { color: #3af; }
+    #ic-group .controls-row { padding-top: 6px; }
     .geo-hidden { display: none !important; } /* control hidden by the active geometry */
   </style>
-  <script type="module" crossorigin src="/webgpu-shallow-water-sim/assets/index-eEgR3nvs.js"></script>
+  <script type="module" crossorigin src="/webgpu-shallow-water-sim/assets/index-BkJsiWRY.js"></script>
 </head>
 <body>
   <canvas id="canvas" width="700" height="700"></canvas>
@@ -62,18 +71,13 @@
       <select id="geometry-select"></select>
     </label>
     <span class="dim">|</span>
-    <label id="resolution-label" title="Spectral resolution of the sphere (triangular truncation T and Gaussian grid). Changing it restarts the run at t = 0 on the new grid but keeps the test case, display, view, moisture, forcing and slider settings. Cost per model day grows with T (T85 costs about 5-6× T42 on a desktop GPU, up to ~10× where the GPU is already busy at T42); the speed slider keeps its model time per frame (speed × 600 s), so higher resolutions run more, shorter steps per frame (dt 600 / 400 / 300 s).">
+    <label id="resolution-label" title="Spectral resolution of the sphere (triangular truncation T and Gaussian grid). Changing it restarts the run at t = 0 on the new grid but keeps the initial condition, display, view, moisture, forcing and slider settings. Cost per model day grows with T (T85 costs about 5-6× T42 on a desktop GPU, up to ~10× where the GPU is already busy at T42); the speed slider keeps its model time per frame (speed × 600 s), so higher resolutions run more, shorter steps per frame (dt 600 / 400 / 300 s).">
       resolution
       <select id="resolution-select"></select>
     </label>
     <span class="dim">|</span>
-    <label id="case-label" style="display:none" title="Initial condition (sphere only). Changing it resets. WS2/WS5 are Williamson et al. (1992) cases 2 and 5; the bump case uses the sigma slider for its width.">
-      test case
-      <select id="case-select"></select>
-    </label>
-    <span class="dim" id="case-sep" style="display:none">|</span>
-    <label id="preset-label" style="display:none" title="Parameter presets for this geometry. Applying one sets the sliders, scheme, layers and display, then resets the run.">
-      preset
+    <label id="preset-label" style="display:none" title="Scenario: a whole bundle for this geometry, namely the initial condition, sliders, display, view, moisture and forcing settings. Applying one resets the run. Shows (custom) as soon as you change a setting by hand (the description below is then replaced by a note).">
+      scenario
       <select id="preset-select"></select>
     </label>
     <span class="dim" id="preset-sep" style="display:none">|</span>
@@ -95,9 +99,20 @@
   <!-- Preset description ("what to look for"), filled by main.js from the selected preset's description -->
   <div id="preset-desc" style="display:none"></div>
 
+  <!-- Initial condition (sphere only, T19): collapsed by default; a scenario (menu above) normally sets it -->
+  <details id="ic-group" style="display:none">
+    <summary>advanced: initial conditions</summary>
+    <div class="controls-row">
+      <label id="case-label" title="Initial condition (sphere): changes ONLY the starting state of the run and resets it; every other setting (sliders, display, view, moisture, forcing) is kept. A scenario, by contrast, sets the whole bundle. Changing it by hand marks the scenario menu (custom). WS2/WS5 are Williamson et al. (1992) cases 2 and 5; the height-bump case uses the sigma slider for its width; 'manual' starts from rest and you add bumps by clicking.">
+        initial condition
+        <select id="case-select"></select>
+      </label>
+    </div>
+  </details>
+
   <!-- Row 2: physics -->
   <div class="controls-row">
-    <label title="IC Gaussian half-width. Change takes effect on reset.">
+    <label title="Gaussian width (sphere: e-folding radius = 2 sigma radians, 1270 km at 0.10). Sets the height-bump initial condition (takes effect on reset) and the width of the bumps added by click-to-perturb (takes effect at the next click).">
       σ <span class="hint">(IC width)</span>
       <input type="range" id="sigma-slider" min="0.03" max="0.20" step="0.01" value="0.10" style="width:110px">
       <span class="val" id="sigma-val">0.10</span>
@@ -131,6 +146,19 @@
     </label>
   </div>
 
+  <!-- Row 2b: click-to-perturb (sphere only, T20) -->
+  <div class="controls-row">
+    <label id="perturb-label" title="Click-to-perturb (sphere): a click on the globe or the map adds a Gaussian height bump to the RUNNING state at the clicked point (width from the sigma slider, amplitude from the slider here; shift-click, alt-click or a touch long-press adds a depression instead). Height only, no wind, so it is out of geostrophic balance: gravity waves radiate away as rings and the rest adjusts. Dragging still rotates the globe, wheel / pinch zoom as before, a double-click resets the view (and adds one bump at most). On automatically for the 'manual' initial condition.">
+      <input type="checkbox" id="perturb-check"> click to perturb
+    </label>
+    <span class="dim">|</span>
+    <label id="perturb-amp-label" title="Height of the bump added by a click, in metres (shift-click: the same size, negative). The width is the sigma slider (e-folding radius 2 sigma radians, 1270 km at the default 0.10). The bump is added without changing the global mean depth.">
+      perturb amplitude <span class="hint">(m)</span>
+      <input type="range" id="perturb-slider" min="10" max="500" step="10" value="100" style="width:110px">
+      <span class="val" id="perturb-val">100</span>
+    </label>
+  </div>
+
   <!-- Row 3: display -->
   <div class="controls-row">
     <label id="view-label" style="display:none" title="Sphere only. map: equirectangular projection; globe: 3D globe (drag to rotate, wheel or pinch to zoom, double-click / double-tap to reset). Same data, display modes and gain; the simulation keeps running.">
@@ -158,11 +186,16 @@
       <input type="range" id="gain-slider" min="1" max="40" step="1" value="5" style="width:110px">
       <span class="val" id="gain-val">5</span>
     </label>
+    <span class="dim">|</span>
+    <label id="palette-label" title="Colour palette, shared by the flat map, the sphere map and the globe. Display only; the simulation is not touched and the choice is kept when you switch geometry, resolution or scenario. Every palette covers all display modes: signed fields (anomalies, vorticity, zonal wind) use its diverging variant, non-negative ones (moisture, rain, wind speed) its sequential variant. 'default' is the original blue map.">
+      palette
+      <select id="palette-select"></select>
+    </label>
     <span class="dim" id="smooth-sep" style="display:none">|</span>
     <label id="smooth-label" style="display:none" title="Bilinear interpolation of the raw fields between grid points (removes the blocky look; the map's default is off, the globe's on).">
       <input type="checkbox" id="smooth-check"> smooth
     </label>
-    <label id="terrain-label" style="display:none" title="Sphere, test cases with topography (WS5): shade the mountain and draw contour lines of its height (every 500 m) and its footprint. Display only; does not change the simulation.">
+    <label id="terrain-label" style="display:none" title="Sphere, initial conditions with topography (WS5): shade the mountain and draw contour lines of its height (every 500 m) and its footprint. Display only; does not change the simulation.">
       <input type="checkbox" id="terrain-check"> terrain
     </label>
     <label id="rotate-label" style="display:none" title="Slowly spin the globe (8 degrees per second).">
